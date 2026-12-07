@@ -119,7 +119,7 @@ def main() -> int:
     check("缴费不满1年·判不符合", sc.get("qualified") is False, str(sc)[:200])
 
     print("\n--- 多轮对话 ---")
-    res = c.call("pension_chat", {"message": "我在广州交了12年社保，1980年出生的"})
+    res = c.call("pension_chat", {"message": "我在深圳交了12年社保，1980年出生的"})
     sc = res.get("structuredContent") or {}
     sid = sc.get("session_id")
     reply1 = sc.get("reply") or ""

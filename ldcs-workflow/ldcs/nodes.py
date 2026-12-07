@@ -6,7 +6,9 @@
   模型生成自然回复，程序不再写"硬话术"。
 """
 import re
+from functools import lru_cache
 
+from . import city as citymod
 from . import prompts
 from .llm import fact_regression, get_llm, parse_json
 from .state import (
@@ -20,18 +22,22 @@ from .state import (
 
 
 # 意图正则硬匹配（先于任何 LLM 兜底）
-_INTENT_RE = re.compile(
-    r"(广州.{0,12}(退休金|养老金|退休|领取|待遇))|(领取地|在广州退休|退休在哪|异地参保|领取养老金)"
-)
+# ⚠️ 带本市名，按城市动态构建（见 ldcs/city.py）；写死会让深圳版认不出「在深圳退休」
+@lru_cache(maxsize=8)
+def _intent_re(local: str):
+    return re.compile(
+        rf"({local}.{{0,12}}(退休金|养老金|退休|领取|待遇))|(领取地|在{local}退休|退休在哪|异地参保|领取养老金)"
+    )
 
 
 def intent_hit(text: str) -> bool:
-    return bool(_INTENT_RE.search(text or ""))
+    return bool(_intent_re(citymod.name()).search(text or ""))
 
 
 # 拼音 → 中文（结论文案中 city_cn 用）
 _CITY_CN = {
-    "guangzhou": "广州", "zhaoqing": "肇庆", "foshan": "佛山", "shenzhen": "深圳",
+    # 两个 code 各自的中文名都要对：切到深圳后「深圳」是省内其他市，不能显示成本市
+    "shenzhen": "深圳", "shenzhen": "深圳", "zhaoqing": "肇庆", "foshan": "佛山",
     "dongguan": "东莞", "shaoguan": "韶关", "zhuhai": "珠海", "huizhou": "惠州",
     "zhongshan": "中山", "jiangmen": "江门", "shantou": "汕头", "zhanjiang": "湛江",
     "qingyuan": "清远", "meizhou": "梅州", "shanwei": "汕尾", "heyuan": "河源",

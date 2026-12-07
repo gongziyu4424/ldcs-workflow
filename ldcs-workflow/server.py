@@ -52,12 +52,70 @@ PUBLIC_KEYS = [
     "retire_birth_year", "retire_birth_month", "retire_category",
     "retire_missing", "retire_result",
     # 失业保险金测算支线
-    "unemp_paid_months", "unemp_reason", "unemp_registered",
+    "unemp_paid_months", "unemp_reason", "unemp_registered", "unemp_start_year",
     "unemp_missing", "unemp_result",
     "attempt_unemp", "unemp_progress", "unemp_in_context",
 ]
 
 sessions: dict[str, dict] = {}
+
+# 会话落盘（2026-12-04 公子宇截图问题：同一通会话里，前面报过的户籍 / 性别 / 出生年月
+# 全没了，再问退休又被反问「您的户籍在哪个省市」）。
+# 根因不在业务逻辑 —— 右侧面板连「性别」「出生年月」都空了，而两轮前 AI 才用这两个
+# 算出 2054 年退休。这是整个 state 归零，不是抽取漏项：线上平台休眠/重启进程时，
+# 只存内存的 sessions 会整段消失，前端聊天记录还在，看起来就像「AI 失忆」。
+# 所以把 state 落到 data/sessions/<sid>.json，重启后按 sid 读回来，其余逻辑一行不改。
+SESS_DIR = ROOT / "data" / "sessions"
+
+
+def _sess_path(sid: str) -> Path:
+    return SESS_DIR / f"{sid}.json"
+
+
+def load_session(sid: str):
+    """按 sid 恢复会话；没有/坏了就返回 None（走新会话）。"""
+    if not sid:
+        return None
+    p = _sess_path(sid)
+    try:
+        if not p.exists():
+            return None
+        saved = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(saved, dict) or not saved:
+        return None
+    # 与 run_flow 同口径：新 state 打底（补齐新增字段），旧值覆盖，None 不覆盖
+    st = dict(new_state())
+    st.update({k: v for k, v in saved.items() if v is not None})
+    return st
+
+
+def save_session(sid: str, state: dict):
+    """落盘会话。只丢运行态字段（下划线开头、本轮脚手架），业务事实一律保留。"""
+    if not sid or not isinstance(state, dict):
+        return
+    try:
+        SESS_DIR.mkdir(parents=True, exist_ok=True)
+        data = {k: v for k, v in state.items()
+                if not str(k).startswith("_") and k != "scaffold"}
+        tmp = _sess_path(sid).with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(_sess_path(sid))   # 原子替换，避免半截文件
+    except Exception:
+        # 落盘失败绝不能影响这一轮回复：内存里的 sessions 照旧生效
+        pass
+
+
+def drop_session(sid: str):
+    sessions.pop(sid, None)
+    if not sid:
+        return
+    try:
+        _sess_path(sid).unlink(missing_ok=True)
+    except Exception:
+        pass
+
 
 
 def _apply_fallback_after_stream(state: dict, scaffold: dict, accumulated_chunks: list[str]):
@@ -208,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/chat/reset":
             sid = payload.get("session_id")
             if sid:
-                sessions.pop(sid, None)
+                drop_session(sid)
             self._send_json(200, {"ok": True})
             return
 
@@ -218,7 +276,7 @@ class Handler(BaseHTTPRequestHandler):
             if not msg:
                 self._send_json(400, {"error": "empty message"})
                 return
-            state = sessions.get(sid)
+            state = sessions.get(sid) or load_session(sid)
             if state is None:
                 state = dict(new_state())
             state = graph.run_once(state, msg)
@@ -234,6 +292,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 state["reply"] = state.get("reply") or ""
             sessions[sid] = state
+            save_session(sid, state)
             pub = {k: state.get(k) for k in PUBLIC_KEYS}
             self._send_json(200, {"session_id": sid, "reply": state.get("reply"), **pub})
             return
@@ -244,10 +303,15 @@ class Handler(BaseHTTPRequestHandler):
             if not msg:
                 self._send_json(400, {"error": "empty message"})
                 return
-            state = sessions.get(sid)
+            state = sessions.get(sid) or load_session(sid)
             if state is None:
                 state = dict(new_state())
             state = graph.run_once(state, msg)
+
+            # 先落一次盘：这一轮抽到的事实是确定值，流式过程中客户端断开/BrokenPipe
+            # 也不能把刚收到的户籍、参保年限丢掉（下一轮还要靠它不反问）。
+            sessions[sid] = state
+            save_session(sid, state)
 
             self._send_sse()
             base_pub = {k: state.get(k) for k in PUBLIC_KEYS}
@@ -287,6 +351,7 @@ class Handler(BaseHTTPRequestHandler):
                             self._emit("token", reply[i:i + step])
 
                 sessions[sid] = state
+                save_session(sid, state)
                 done_pub = {k: state.get(k) for k in PUBLIC_KEYS}
                 done_pub["session_id"] = sid
                 self._emit("done", done_pub)

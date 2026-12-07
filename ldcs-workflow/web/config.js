@@ -16,12 +16,13 @@
 
   // ---------------- 字段定义 ----------------
   // 全局参数 tab：人设 + 业务阈值（一次全部渲染）
+  // 本版本只服务深圳，没有城市切换项 —— 地名的唯一出口在 ldcs/city.py。
   const GLOBAL_FIELDS = [
     { path: ['system', 'agent_system_prompt'], label: '客服人设（agent system prompt）', type: 'textarea', height: 240,
       sub: '面向用户的所有回复都基于这个 system prompt 生成' },
     { path: ['business', 'male_age_threshold'], label: '男性首次参保年龄门槛（岁，达到 = 不符合）', type: 'number' },
     { path: ['business', 'female_age_threshold'], label: '女性首次参保年龄门槛（岁，达到 = 不符合）', type: 'number' },
-    { path: ['business', 'gd_other_years_required'], label: '广东省内非广州户籍：在广州累计缴费年限门槛（年）', type: 'number' },
+    { path: ['business', 'gd_other_years_required'], label: '广东省内非深圳户籍：在深圳累计缴费年限门槛（年）', type: 'number' },
     { path: ['business', 'other_prov_years_required'], label: '广东省外户籍：在广东省内累计参保年限门槛（年）', type: 'number' },
     { path: ['business', 'max_huji_retry'], label: '反问1（户籍）最多重试次数', type: 'number' },
     { path: ['business', 'max_gender_age_retry'], label: '反问2（性别/年龄/年数）最多重试次数', type: 'number' },
@@ -38,15 +39,15 @@
     ext_retire: { title: '抽取出生年月/人员类别 system (extract_retire)', sub: '「退休时间测算」槽位抽取用；输出 birth_year / birth_month / category（male | female_cadre | female_worker）', fields: [{ path: ['system', 'extract_retire_system'], type: 'textarea', height: 320 }] },
     ext_unemp: { title: '抽取失业金槽位 system (extract_unemp)', sub: '「失业保险金测算」槽位抽取用；输出 paid_months（统一折算总月数，如 3年6个月 → 42）、reason_code（**离职情形码，模型按语义直接判**：contract_end/laid_off/dismissed/mutual/employer_fault/other_lawful/voluntary）、reason_text（离职原因原话，留作线索与兜底）、registered（**是否已办理失业登记**；求职要求由经办核验，不问）', fields: [{ path: ['system', 'extract_unemp_system'], type: 'textarea', height: 380 }] },
     sys_intent: { title: '意图识别 system (classify_intent)', sub: '每轮由模型判断用户意图（retire 问退休时间 / location 问在哪领 / unemp 问失业金 / query 只在用户没提新业务诉求、单问手续或查询时命中 → 引导粤省事查询或办理 / followup 结论后追问 / off_topic 无关）。⚠️ 带业务诉求的「怎么操作/怎么申请」一律判业务意图、先进流程算，不能甩粤省事；模型不可用时自动回退规则判定', fields: [{ path: ['system', 'classify_intent_system'], type: 'textarea', height: 380 }] },
-    h_ask_huji: { title: '反问 1：户籍 (ask_huji)', sub: '第一次进入工具时询问户籍地（是否省内 / 是否广州）', fields: [{ path: ['hints', 'ask_huji'], type: 'textarea', height: 130 }] },
+    h_ask_huji: { title: '反问 1：户籍 (ask_huji)', sub: '第一次进入工具时询问户籍地（是否省内 / 是否深圳）', fields: [{ path: ['hints', 'ask_huji'], type: 'textarea', height: 130 }] },
     h_ask_huji_retry: { title: '反问 1：重试 (ask_huji_retry)', sub: '模板含 {attempt} 占位符', fields: [{ path: ['hints', 'ask_huji_retry'], type: 'textarea', height: 130 }] },
     h_ask_gender_age: { title: '反问 2：性别/年龄 (ask_gender_age)', sub: '省外户籍时收集两个变量（性别、首次参保年龄）；含 {missing} {known} 占位符', fields: [{ path: ['hints', 'ask_gender_age'], type: 'textarea', height: 220 }] },
     h_ask_gender_age_retry: { title: '反问 2：补问 (ask_gender_age_retry)', sub: '含 {attempt} {missing} {known} {note}；{missing} 只列还缺的项，{known} 是已收集到的信息；缺年龄时按搭配问——用户报过参保年份→问出生年份，否则问参保年龄', fields: [{ path: ['hints', 'ask_gender_age_retry'], type: 'textarea', height: 260 }] },
     h_ask_unknown_guide: { title: '答不上来/问怎么办：粤省事指引 (ask_unknown_guide)', sub: '各支线通用：用户答不上被问的那一项（不记得/不清楚/不知道），或反问「这怎么查、在哪办、怎么申请」时使用 → 引导粤省事查询或办理，并说明路径稍候短信发给他', fields: [{ path: ['hints', 'ask_unknown_guide'], type: 'textarea', height: 180 }] },
     h_ask_retire: { title: '反问 3：出生年月/人员类别 (ask_retire)', sub: '「退休时间测算」收集输入：出生年月（年+月）+ 人员类别', fields: [{ path: ['hints', 'ask_retire'], type: 'textarea', height: 160 }] },
     h_ask_retire_retry: { title: '反问 3：补问 (ask_retire_retry)', sub: '模板含 {attempt} {missing} 占位符；{missing} 只列还缺的项', fields: [{ path: ['hints', 'ask_retire_retry'], type: 'textarea', height: 150 }] },
-    h_conclusion_gz: { title: '结论 A · 广州户籍', sub: '最后参保地在广州即可', fields: [{ path: ['hints', 'conclusion_gz'], type: 'textarea', height: 140 }] },
-    h_conclusion_gd_other: { title: '结论 B · 省内非广州', sub: '模板含 {city_cn}；两条件：广州缴满 5 年 + 最后参保地', fields: [{ path: ['hints', 'conclusion_gd_other'], type: 'textarea', height: 160 }] },
+    h_conclusion_gz: { title: '结论 A · 深圳户籍', sub: '最后参保地在深圳即可', fields: [{ path: ['hints', 'conclusion_gz'], type: 'textarea', height: 140 }] },
+    h_conclusion_gd_other: { title: '结论 B · 省内非深圳', sub: '模板含 {city_cn}；两条件：深圳缴满 5 年 + 最后参保地', fields: [{ path: ['hints', 'conclusion_gd_other'], type: 'textarea', height: 160 }] },
     h_conclusion_other_qualify: { title: '结论 C · 省外·符合', sub: '模板含 {gender_cn} {first_ins_age} {gd_years} {years_required}；三条件', fields: [{ path: ['hints', 'conclusion_other_qualify'], type: 'textarea', height: 170 }] },
     h_conclusion_other_unqualify: { title: '结论 D · 省外·超龄', sub: '模板含 {gender_cn} {first_ins_age}', fields: [{ path: ['hints', 'conclusion_other_unqualify'], type: 'textarea', height: 160 }] },
     h_conclusion_other_unqualify_years: { title: '结论 D · 省外·年限不足', sub: '模板含 {gender_cn} {first_ins_age} {gd_years} {years_required}', fields: [{ path: ['hints', 'conclusion_other_unqualify_years'], type: 'textarea', height: 160 }] },
@@ -105,6 +106,15 @@
       el = document.createElement('input');
       el.type = 'number';
       el.value = val == null ? '' : val;
+    } else if (f.type === 'select') {
+      el = document.createElement('select');
+      (f.options || []).forEach(o => {
+        const op = document.createElement('option');
+        op.value = o.value;
+        op.textContent = o.label;
+        if (String(o.value) === String(val)) op.selected = true;
+        el.appendChild(op);
+      });
     } else {
       el = document.createElement('input');
       el.type = 'text';
@@ -114,6 +124,11 @@
       let v = el.value;
       if (f.type === 'number') v = v === '' ? null : Number(v);
       setAtPath(window.cfgCache, f.path, v);
+      markDirty();
+    });
+    // select 的 change 在部分浏览器不触发 input，双保险（切城市必须立刻生效）
+    el.addEventListener('change', () => {
+      setAtPath(window.cfgCache, f.path, el.value);
       markDirty();
     });
     wrap.appendChild(el);
@@ -164,6 +179,9 @@
     const btn = $('btnCfgSave');
     btn.disabled = true;
     setStatus('busy', '保存中…');
+    // 城市变了要整页刷新：演示台的标题、规则说明、示例问法都是加载时替换的，
+    // 不刷新的话「当前城市」已是深圳、页面还写着深圳。
+    const cityBefore = (window.cfgCache || {}).city;
     try {
       const res = await fetch('/api/config', {
         method: 'POST',
@@ -176,6 +194,10 @@
       dirty = false;
       setStatus('ok', '已保存并立即生效');
       setView(view);
+      if (final.city !== cityBefore) {
+        setStatus('ok', '城市已切换，正在刷新页面…');
+        setTimeout(() => location.reload(), 600);
+      }
     } catch (e) {
       setStatus('err', '保存失败：' + e.message);
     } finally {

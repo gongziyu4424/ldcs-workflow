@@ -69,9 +69,9 @@ DEFAULT_FLOW = {
            {"kind": "missing_huji"}),
         _n("classify_huji", "condition", "户籍分类", 890, 140,
            {"kind": "classify_huji"}),
-        _n("conclude_gz", "say", "结论 · 广州户籍", 1060, 60,
+        _n("conclude_gz", "say", "结论 · 深圳户籍", 1060, 60,
            {"action": "conclusion", "branch": "gz"}),
-        _n("conclude_gd", "say", "结论 · 省内非广州", 1060, 180,
+        _n("conclude_gd", "say", "结论 · 省内非深圳", 1060, 180,
            {"action": "conclusion", "branch": "gd_other"}),
         _n("ask_ga", "say", "反问2 · 性别年龄", 1060, 320,
            {"action": "ask_gender_age", "stage_after": "await_gender_age"}),
@@ -139,13 +139,19 @@ DEFAULT_FLOW = {
     "edges": [
         _e("start", "route_intent", "", ""),
         # 意图路由 → 分支
+        # ⚠️ 退休时间这一条必须**先抽取再判齐全**（2026-12-04 修）：
+        #    用户常把「我是谁」和「我要算什么」放同一句
+        #    （「1988年的男性，是企业职工，什么时候退休」），
+        #    直接跳 ask_retire 就等于把这句里的事实丢掉、再问一遍。
+        #    户籍那一条**不能**这么改：首句地名常是领取地/参保地而非户籍，
+        #    先抽会把户籍判错，宁可多问一句。
         _e("route_intent", "ask_huji", "ask_huji", "命中"),
         _e("route_intent", "off_topic", "off_topic", "无关"),
         _e("route_intent", "followup", "followup", "已完成"),
         _e("route_intent", "guide_ss", "guide_ss", "查询指引"),
         _e("route_intent", "extract_huji", "extract_huji", "await_huji"),
         _e("route_intent", "extract_ga", "extract_ga", "await_gender_age"),
-        _e("route_intent", "ask_retire", "retire", "退休时间"),
+        _e("route_intent", "extract_retire", "retire", "退休时间"),
         _e("route_intent", "extract_retire", "extract_retire", "await_retire"),
         _e("route_intent", "ask_unemp", "unemp", "失业金"),
         _e("route_intent", "extract_unemp", "extract_unemp", "await_unemp"),
@@ -158,8 +164,8 @@ DEFAULT_FLOW = {
         _e("huji_attempt", "ask_huji_retry", "retry", "重试"),
         _e("huji_attempt", "fallback", "giveup", "放弃"),
         _e("ask_huji_retry", "extract_huji", "", "再答"),
-        _e("classify_huji", "conclude_gz", "gz", "广州"),
-        _e("classify_huji", "conclude_gd", "gd_other", "省内非广州"),
+        _e("classify_huji", "conclude_gz", "gz", "深圳"),
+        _e("classify_huji", "conclude_gd", "gd_other", "省内非深圳"),
         _e("classify_huji", "check_ga", "other_prov", "省外"),
         # 性别年龄主链
         _e("ask_ga", "extract_ga", "", "答后"),
@@ -288,8 +294,8 @@ FLOW_META = {
         {"action": "guide_ss", "label": "查询指引 · 引导粤省事", "terminal": True},
     ],
     "branches": [
-        {"branch": "gz", "label": "结论 · 广州户籍"},
-        {"branch": "gd_other", "label": "结论 · 省内非广州"},
+        {"branch": "gz", "label": "结论 · 深圳户籍"},
+        {"branch": "gd_other", "label": "结论 · 省内非深圳"},
         {"branch": "other_qualify", "label": "结论 · 省外符合"},
         {"branch": "other_unqualify", "label": "结论 · 省外超龄"},
     ],

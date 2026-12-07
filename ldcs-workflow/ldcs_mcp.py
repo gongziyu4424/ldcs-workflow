@@ -34,7 +34,7 @@ SESSION_FILE = ROOT / ".mcp_sessions.json"
 MAX_SESSIONS = 40
 
 INSTRUCTIONS = """\
-本 server 提供广州社保三项测算：待遇领取地、退休时间、失业保险金。
+本 server 提供深圳社保三项测算：待遇领取地、退休时间、失业保险金。
 
 两种用法，按需选：
 1) 多轮问答式（pension_chat）—— 模拟话务员，信息不全时一次只追问一句。
@@ -97,6 +97,7 @@ STAGE_CN = {
     "await_unemp": "等待回答：缴费月数 / 离职情形",
     "done": "当前支线已出结论",
 }
+
 GENDER_CN = {"male": "男", "female": "女", "男": "男", "女": "女"}
 
 # 摘要里把内部码换成中文，避免模型把 "guangdong" 当成人话复述出去
@@ -512,7 +513,7 @@ TOOLS: list[dict] = [
                     "description": "离职情形：contract_end 合同期满/单位注销；laid_off 裁员或单位单方解除；dismissed 开除辞退；mutual 协商一致；employer_fault 单位违法被迫离职；other_lawful 其他法定情形；voluntary 本人主动辞职（不符合条件）",
                 },
                 "registered": {"type": "boolean", "description": "是否已办理失业登记"},
-                "min_wage": {"type": "integer", "description": "当地最低工资标准（元/月），默认 2680"},
+                "min_wage": {"type": "integer", "description": "当地最低工资标准（元/月），默认 2700"},
             },
             "required": ["paid_months"],
         },

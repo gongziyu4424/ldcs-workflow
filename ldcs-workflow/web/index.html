@@ -338,7 +338,7 @@
           <div class="row"><span class="k">年龄性别判定</span><span class="v" id="judge">—</span></div>
           <div class="row"><span class="k">退休时间测算</span><span class="v" id="fRetireRes">—</span></div>
           <div class="row"><span class="k">失业金测算</span><span class="v" id="fUnempRes">—</span></div>
-          <div class="thr-line" id="ruleLine">规则：男首次参保 &lt; 50 岁，女 &lt; 40 岁；户籍按 广州 / 广东省内 / 省外 三分支</div>
+          <div class="thr-line" id="ruleLine">规则：男首次参保 &lt; 50 岁，女 &lt; 40 岁；户籍按 深圳 / 广东省内 / 省外 三分支</div>
         </div>
       </aside>
     </main>
@@ -398,8 +398,8 @@
               <button class="navbtn" data-key="h_ask_retire">反问3：出生年月/类别</button>
               <button class="navbtn" data-key="h_ask_retire_retry">反问3：补问</button>
               <div class="grp">结论</div>
-              <button class="navbtn" data-key="h_conclusion_gz">结论 A · 广州户籍</button>
-              <button class="navbtn" data-key="h_conclusion_gd_other">结论 B · 省内非广州</button>
+              <button class="navbtn" data-key="h_conclusion_gz">结论 A · 深圳户籍</button>
+              <button class="navbtn" data-key="h_conclusion_gd_other">结论 B · 省内非深圳</button>
               <button class="navbtn" data-key="h_conclusion_other_qualify">结论 C · 省外·符合</button>
               <button class="navbtn" data-key="h_conclusion_other_unqualify">结论 D · 省外·超龄</button>
               <button class="navbtn" data-key="h_conclusion_other_unqualify_years">结论 D · 省外·年限不足</button>
@@ -432,7 +432,9 @@
 // 工具与常量
 // =====================================================================
 const CN = {
-  guangdong:'广东省', guangzhou:'广州市', zhaoqing:'肇庆市', foshan:'佛山市', shenzhen:'深圳市',
+  // ⚠️ 每个 code 的中文名都要对：深圳是本市的，广州等地市属于「省内其他市」，
+  //    名字写串了页面就会显示成错的市。
+  guangdong:'广东省', shenzhen:'深圳市', guangzhou:'广州市', zhaoqing:'肇庆市', foshan:'佛山市',
   dongguan:'东莞市', shaoguan:'韶关市', zhuhai:'珠海市', huizhou:'惠州市', zhongshan:'中山市',
   jiangmen:'江门市', shantou:'汕头市', zhanjiang:'湛江市',
   jiangxi:'江西省', jiujiang:'九江市', hunan:'湖南省', changsha:'长沙市', guangxi:'广西',
@@ -445,9 +447,12 @@ const STAGE = {
   idle:['未开始','idle'], await_huji:['等待户籍回答','q'], await_gender_age:['等待性别/年龄回答','q'],
   await_retire:['等待出生年月/人员类别','q'], await_unemp:['等待失业金信息','q'], done:['流程完成','done']
 };
-const BRANCH = { gz:'广州户籍', gd_other:'广东省内 · 非广州', other_prov:'广东省外' };
+// 本地城市名：页面上的地名（标题、规则说明、分支标签、示例问法）都用它。
+// 启动时会用 /api/config 返回的城市覆盖，读不到就用这里的兜底值。
+let LOCAL_CITY = '深圳';
+const BRANCH = () => ({ gz: LOCAL_CITY + '户籍', gd_other: '广东省内 · 非' + LOCAL_CITY, other_prov: '广东省外' });
 const JUDGE = { qualify:'符合条件', unqualify:'不符合条件' };
-const RCAT = { male:'男职工', female_cadre:'原55岁退休女职工', female_worker:'原50岁退休女职工' };
+const RCAT = { male:'男职工', female_cadre:'原55岁退休女职工', female_worker:'原50岁退休女职工', flexible:'灵活就业人员' };
 // 失业金 · 离职原因（对应 unemp_calc.INVOLUNTARY_SHORT / VOLUNTARY_LABEL）
 const UREASON = {
   contract_end:'合同期满/单位主体消亡', laid_off:'单位裁员或单位解除',
@@ -459,11 +464,20 @@ const UREASON = {
 const UFAIL = { pay:'缴费不满1年', reason:'本人主动辞职', register:'未办失业登记' };
 const fmtM = m => { const y = Math.floor(m/12), r = m%12; return y ? (y+'年'+(r?r+'个月':'')) : (m+'个月'); };
 
+// 城市名占位符。
+// ⚠️ 按钮上显示的文字，和点下去「实际发出去的文字」，必须是同一份模板算出来的。
+//    曾经踩过：按钮渲染时拼出一份地名，页面改名时又去改已生成的按钮文字，
+//    结果看着对、发出去的却是旧值。这里改成占位符 + 点击时求值，
+//    从结构上就不允许「显示」与「载荷」分成两份。
+const CITY_SLOT = '{城市}';
+const cityText = s => (s || '').split(CITY_SLOT).join(LOCAL_CITY);
+
 // 热门问题：开场摆在咨询窗顶端的弹窗里（不再是底部快捷话术）。
 // 用户一交互（点任一问题 / 自己打字）就收起成一条窄栏，可再点开。
 // ⚠️ 只放本工具真正覆盖的业务；没有对应知识的（如「医保怎么报」）不要放。
-const HOT_QUESTIONS = [
-  '想领广州退休金怎么操作',
+// ⚠️ 城市名一律写占位符，不要写死「深圳」，也不要在这里拼 LOCAL_CITY。
+const hotQuestions = () => [
+  '想领' + CITY_SLOT + '退休金怎么操作',
   '我什么时候能退休',
   '我能领多少失业金',
   '我能领失业金吗',
@@ -496,6 +510,27 @@ async function apiResetConfig(){
   const r = await fetch('/api/config/reset', {method:'POST'});
   if(!r.ok) throw new Error('reset failed');
   return await r.json();
+}
+
+// 把页面上的「深圳」整体换成当前城市名（文本节点级别，只扫一次）。
+// 标题、规则说明、分支标签、示例问法都靠这一步跟随城市，不用在 HTML 里到处写变量。
+function applyCityName(name){
+  if(!name || name === LOCAL_CITY) return;
+  const old = LOCAL_CITY;
+  LOCAL_CITY = name;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+  const nodes = [];
+  while(walker.nextNode()) nodes.push(walker.currentNode);
+  nodes.forEach(n => { if(n.nodeValue && n.nodeValue.indexOf(old) >= 0){
+    n.nodeValue = n.nodeValue.split(old).join(name);
+  }});
+  // 输入框的 placeholder 不在文本节点里，单独处理
+  document.querySelectorAll('input[placeholder]').forEach(el => {
+    if(el.placeholder.indexOf(old) >= 0) el.placeholder = el.placeholder.split(old).join(name);
+  });
+  // 热门问题按钮整块重建：光换文字不够，onclick 里捕获的是旧值。
+  // 重建一次，显示和点击载荷都从新模板重新算。
+  renderHotq();
 }
 
 // =====================================================================
@@ -544,11 +579,12 @@ function setHotq(open){
 function renderHotq(){
   const list = $('hotqList'); if(!list) return;
   list.innerHTML = '';
-  HOT_QUESTIONS.forEach(txt => {
+  hotQuestions().forEach(tpl => {
     const b = document.createElement('button');
     b.className = 'chip';
-    b.textContent = txt;
-    b.onclick = () => send(txt);
+    // 显示与点击都用占位符模板，点击那一刻再求值 → 永远跟着当前城市
+    b.textContent = cityText(tpl);
+    b.onclick = () => send(cityText(tpl));
     list.appendChild(b);
   });
 }
@@ -581,8 +617,11 @@ function renderState(d){
     $('fRetireRes').textContent = (rr && rr.ok) ? (rr.retire_cn + '（' + rr.retire_age_cn + '）') : '—';
   }
   if ($('fUnempPaid')) {
+    // 只报了「哪一年入职」还没报月数时，别显示「—」（看着像没听见），
+    // 明写「2025年入职（月数待补）」，跟 AI 正在问的内容对得上
     $('fUnempPaid').textContent = (d.unemp_paid_months != null)
-      ? fmtM(d.unemp_paid_months) : '—';
+      ? fmtM(d.unemp_paid_months)
+      : (d.unemp_start_year ? d.unemp_start_year + '年入职（月数待补）' : '—');
   }
   if ($('fUnempReason')) {
     $('fUnempReason').textContent = d.unemp_reason
@@ -599,9 +638,9 @@ function renderState(d){
       if (ur.eligible){
         $('fUnempRes').textContent = ur.paid_cn + ' → ' + amt;
       } else if (ur.qualified){
-        // 资格符合、只差办失业登记 —— 不说「不符合」，办完登记就能申请
+        // 资格符合、只是没问过登记 → 提示「如未办登记，先办再申请」，不说「不符合」
         $('fUnempRes').textContent = (ur.paid_cn ? ur.paid_cn + ' → ' : '') + amt
-          + '（未办失业登记，办完即可申请）';
+          + '（如未办失业登记，先办登记再申请）';
       } else {
         const why = (ur.blocked || ur.failed || []).map(k => UFAIL[k] || k).join('、') || '不符合';
         $('fUnempRes').textContent = (ur.paid_cn ? ur.paid_cn + ' · ' : '') + '不符合（' + why + '）';
@@ -612,7 +651,7 @@ function renderState(d){
   }
   $('warnAge').style.display = d.age_ambiguous ? '' : 'none';
 
-  $('branch').textContent = d.branch ? BRANCH[d.branch] : '—';
+  $('branch').textContent = d.branch ? (BRANCH()[d.branch] || d.branch) : '—';
   const jEl = $('judge');
   if (d.judge === 'qualify'){ jEl.textContent = JUDGE.qualify; jEl.className='tag done'; }
   else if (d.judge === 'unqualify'){ jEl.textContent = JUDGE.unqualify; jEl.className='tag bad'; }
@@ -767,6 +806,11 @@ $('btnViewConfig').onclick = () => showView('config');
 (function init(){
   showView('demo');
   initDemo();
+  // 页面地名以服务端配置为准（本版本固定深圳，读不到就用常量兜底）
+  apiGetConfig().then(cfg => {
+    const name = (cfg && cfg.city === 'shenzhen') ? '深圳' : LOCAL_CITY;
+    applyCityName(name);
+  }).catch(() => {});
 })();
 </script>
 </body>

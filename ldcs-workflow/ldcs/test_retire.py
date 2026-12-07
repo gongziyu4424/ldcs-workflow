@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from .retire_calc import (
-    FEMALE_CADRE, FEMALE_WORKER, MALE, calc_retirement, category_from_text,
+    FEMALE_CADRE, FEMALE_WORKER, FLEXIBLE, MALE, calc_retirement, category_from_text,
     format_result_cn, min_contribution_for, normalize_category,
 )
 
@@ -41,6 +41,14 @@ CASES = [
     (1984, 10, FEMALE_WORKER, 59, "54周岁11个月", (2039, 9)),
     (1984, 11, FEMALE_WORKER, 60, "55周岁", (2039, 11)),  # 封顶 55
     (1985, 1, FEMALE_WORKER, 60, "55周岁", (2040, 1)),
+
+    # ---- 灵活就业人员（公子宇 2026-12-07）：按女干部规则，**不区分男女** ----
+    # 取值必须与上面的 FEMALE_CADRE 逐条一致；与 MALE 必须不同（否则就是没生效）
+    (1988, 2, FLEXIBLE, 36, "58周岁", (2046, 2)),        # 封顶 58
+    (1969, 12, FLEXIBLE, 0, "55周岁", (2024, 12)),      # 2025 前到龄，不延迟
+    (1970, 1, FLEXIBLE, 1, "55周岁1个月", (2025, 2)),
+    (1970, 5, FLEXIBLE, 2, "55周岁2个月", (2025, 7)),
+    (1981, 9, FLEXIBLE, 36, "58周岁", (2039, 9)),        # 封顶 58
 ]
 
 FAIL = []
@@ -90,9 +98,29 @@ def main():
     for alias, expect in [("男", MALE), ("男职工", MALE), ("女干部", FEMALE_CADRE),
                           ("女职工", None), ("女工人", FEMALE_WORKER),
                           ("原55", FEMALE_CADRE), ("原50", FEMALE_WORKER),
-                          ("male", MALE), ("female_worker", FEMALE_WORKER)]:
+                          ("male", MALE), ("female_worker", FEMALE_WORKER),
+                          ("灵活就业", FLEXIBLE), ("灵活就业人员", FLEXIBLE),
+                          ("个体户", FLEXIBLE), ("自由职业", FLEXIBLE),
+                          ("非全日制", FLEXIBLE), ("无雇工的个体工商户", FLEXIBLE)]:
         check(normalize_category(alias) == expect, f"别名 {alias} 应归一为 {expect}")
     check(normalize_category("火星人") is None, "无法识别的类别应返回 None")
+
+    # 灵活就业 = 女干部规则、不区分男女（2026-12-07 口径）
+    # 逐字段比对：与 female_cadre 完全一致；与 male 必须不同（否则规则没生效）
+    for by, bm in [(1988, 2), (1975, 6), (1969, 12), (1981, 9)]:
+        fl = calc_retirement(by, bm, FLEXIBLE)
+        fc = calc_retirement(by, bm, FEMALE_CADRE)
+        ml = calc_retirement(by, bm, MALE)
+        check(fl["retire_age_months"] == fc["retire_age_months"],
+              f"{by}-{bm:02d} 灵活就业退休年龄应与女干部一致（{fc['retire_age_cn']}），实得{fl['retire_age_cn']}")
+        check((fl["retire_year"], fl["retire_month"]) == (fc["retire_year"], fc["retire_month"]),
+              f"{by}-{bm:02d} 灵活就业退休时间应与女干部一致，实得{fl['retire_cn']}")
+        check(fl["min_contribution_cn"] == fc["min_contribution_cn"],
+              f"{by}-{bm:02d} 灵活就业最低缴费年限应与女干部一致")
+        check(fl["retire_age_months"] != ml["retire_age_months"],
+              f"{by}-{bm:02d} 灵活就业**不能**按男职工算（{ml['retire_age_cn']}）")
+        check(fl["category_cn"] == "灵活就业人员",
+              f"类别名应为「灵活就业人员」，实得{fl['category_cn']}")
 
     # 用户原话 → 类别（程序兜底）：抽取层漏抽时靠这个兜住，不能再问第二遍
     for text, gender, expect in [
@@ -101,22 +129,43 @@ def main():
         ("女干部，1981年9月出生", None, FEMALE_CADRE),
         ("女职工", None, None),            # 歧义说法不能猜
         ("女", None, None),                # 只知道性别，不能猜
-        ("我是管理岗", None, None),          # 不带性别不能猜
-        ("我是管理岗", "female", FEMALE_CADRE),
-        ("女的，工人", "female", FEMALE_WORKER),
-        ("工人身份", "female", FEMALE_WORKER),
-        # 用户常直接用岗位描述回答「干部还是工人」，必须能落类别
-        ("在工厂打工", "female", FEMALE_WORKER),
-        ("厂里上班", "female", FEMALE_WORKER),
-        ("车间", "female", FEMALE_WORKER),
-        ("普工", "female", FEMALE_WORKER),
-        ("坐办公室", "female", FEMALE_CADRE),
-        ("在事业单位", "female", FEMALE_CADRE),
-        ("教师", "female", FEMALE_CADRE),
-        # 性别未知时不能凭岗位描述猜（「在工厂打工」也可能是男的）
+        # 以下三条断言的是**边界**（2026-12-07 收窄）：程序只认类别名，
+        # 岗位描述与性别推断一律交模型（提示词里有映射）。
+        ("我是管理岗", None, None),
+        ("我是管理岗", "female", None),       # gender 参数已不参与判定
+        ("女的，工人", "female", None),       # 「工人」不是类别名
+        ("工人身份", "female", None),         # 不带性别的身份词也不猜
+        # ---- 需要推断的行为 / 岗位描述：程序一律不猜，交模型 ----
+        # 程序猜错是**静默错误**（男灵活就业 60→63 差 5 岁，用户看着还挺正常），
+        # 模型漏抽时宁可重问一句。
+        ("在工厂打工", "female", None),
+        ("厂里上班", "female", None),
+        ("车间", "female", None),
+        ("普工", "female", None),
+        ("坐办公室", "female", None),
+        ("在事业单位", "female", None),
+        ("教师", "female", None),
         ("在工厂打工", None, None),
         ("在工厂打工", "male", None),
-        ("男的", "male", MALE),
+        ("男的", "male", None),              # 只说了性别、没说类别 → 交模型
+        # 灵活就业（身份与性别正交）：**说出类别名**程序就认
+        ("我是灵活就业的", None, FLEXIBLE),
+        ("灵活就业人员", None, FLEXIBLE),
+        ("个体户", None, FLEXIBLE),
+        ("我是自己做小生意的", None, None),   # 只能靠模型判，程序不猜
+        ("灵活就业的女性", "female", FLEXIBLE),  # 不能因为「女」判成女干部
+        ("男的，灵活就业", "male", FLEXIBLE),    # 不能因为「男」判成男职工
+        # 行为描述 / 平台就业：要判「有没有劳动关系、社保谁交」，交模型
+        ("送外卖的", None, None),
+        ("跑网约车", None, None),
+        ("我自己在交社保", None, None),
+        ("社保是我个人缴的", None, None),
+        ("社保自己交的", None, None),
+        ("在单位做管理、技术这类工作", "female", None),
+        ("一线操作的活儿", "female", None),
+        # 有单位、有劳动关系 → 不是灵活就业（模型判；程序不猜也不认）
+        ("我在快递公司上班", None, None),
+        ("公司在给我交社保", None, None),
     ]:
         check(category_from_text(text, gender) == expect,
               f"原话 {text!r}(gender={gender}) 应判为 {expect}")

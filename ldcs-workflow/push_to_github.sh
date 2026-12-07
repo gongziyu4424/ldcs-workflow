@@ -2,14 +2,14 @@
 # 一键把本目录推到 GitHub。
 #
 # 用法：
-#   GH_TOKEN=ghp_xxxxx ./push_to_github.sh                  # 默认仓名 ldcs-workflow，私有
-#   GH_TOKEN=ghp_xxxxx ./push_to_github.sh ldcs-workflow    # 指定仓名
+#   GH_TOKEN=ghp_xxxxx ./push_to_github.sh                    # 默认仓名 ldcs-pension-shenzhen，私有
+#   GH_TOKEN=ghp_xxxxx ./push_to_github.sh 你的仓名           # 指定仓名
 #
 # Token 从环境变量传入，不写进任何文件、不写进 .git/config。
 # 需要权限：classic token 勾 repo；fine-grained token 勾 Administration(读写) + Contents(读写)。
 set -euo pipefail
 
-REPO="${1:-ldcs-workflow}"
+REPO="${1:-ldcs-pension-shenzhen}"
 
 if [ -z "${GH_TOKEN:-}" ]; then
   echo "❌ 没给 token。用法：GH_TOKEN=ghp_xxx ./push_to_github.sh [仓名]" >&2
@@ -34,7 +34,7 @@ CODE="$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$API/repos/$OWNER/$
 if [ "$CODE" = "404" ]; then
   echo "  不存在，创建私有仓库"
   curl -fsS -X POST "${AUTH[@]}" "$API/user/repos" \
-    -d "{\"name\":\"$REPO\",\"private\":true,\"description\":\"广州养老三项测算工作流 + MCP server\"}" \
+    -d "{\"name\":\"$REPO\",\"private\":true,\"description\":\"深圳养老三项测算工作流（待遇领取地 / 退休时间 / 失业保险金）\"}" \
     -o /dev/null || { echo "❌ 建仓失败（token 缺 Administration 权限？）" >&2; exit 1; }
 elif [ "$CODE" = "200" ]; then
   echo "  已存在，直接推"
@@ -54,7 +54,7 @@ if git diff --cached --quiet 2>/dev/null; then
   echo "→ 没有新改动"
 else
   git -c user.name="${OWNER}" -c user.email="${OWNER}@users.noreply.github.com" \
-    commit -q -m "feat: 待遇测算工作流 + MCP server"
+    commit -q -m "feat: 深圳养老三项测算工作流"
 fi
 
 echo "→ 推送"

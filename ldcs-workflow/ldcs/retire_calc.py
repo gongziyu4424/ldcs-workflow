@@ -16,7 +16,6 @@
 """
 from __future__ import annotations
 
-import re
 from typing import Optional
 
 # ---------------------------------------------------------------------------
@@ -25,11 +24,20 @@ from typing import Optional
 MALE = "male"                     # 男职工（原 60 岁）
 FEMALE_CADRE = "female_cadre"     # 原 55 岁退休女职工（女干部 / 管理技术岗）
 FEMALE_WORKER = "female_worker"   # 原 50 岁退休女职工（女工人）
+# 灵活就业人员（公子宇 2026-12-07 口径）：按「女干部」规则，**不区分男女**。
+# 定义（《社会保险法》口径，三类）：
+#   ① 无雇工的个体工商户；
+#   ② 未在用人单位参加基本养老保险的非全日制从业人员；
+#   ③ 依托电子商务、网络约车、网络送餐、快递物流等新业态平台就业，
+#      且未与新业态平台企业建立劳动关系的新型就业形态从业人员。
+# ⚠️ 男性灵活就业 = 原 55 岁起延迟到 58 岁，**不是**男职工的 60→63。
+FLEXIBLE = "flexible"
 
 CATEGORY_CN = {
     MALE: "男职工",
     FEMALE_CADRE: "原55周岁退休女职工",
     FEMALE_WORKER: "原50周岁退休女职工",
+    FLEXIBLE: "灵活就业人员",
 }
 
 # 原法定退休年龄（单位：月）
@@ -37,6 +45,7 @@ BASE_AGE_MONTHS = {
     MALE: 60 * 12,
     FEMALE_CADRE: 55 * 12,
     FEMALE_WORKER: 50 * 12,
+    FLEXIBLE: 55 * 12,          # 同女干部
 }
 
 # 延迟步长：每 STEP 个月延迟 1 个月
@@ -44,13 +53,15 @@ DELAY_STEP = {
     MALE: 4,
     FEMALE_CADRE: 4,
     FEMALE_WORKER: 2,
+    FLEXIBLE: 4,                # 同女干部
 }
 
-# 延迟上限（单位：月）—— 男 63 / 女干部 58 / 女工人 55
+# 延迟上限（单位：月）—— 男 63 / 女干部 58 / 女工人 55 / 灵活就业 58
 DELAY_CAP = {
     MALE: 36,
     FEMALE_CADRE: 36,
     FEMALE_WORKER: 60,
+    FLEXIBLE: 36,               # 同女干部（55 → 58）
 }
 
 # 政策施行时间
@@ -101,6 +112,12 @@ _ALIAS = {
     "female_worker": FEMALE_WORKER, "女工人": FEMALE_WORKER,
     "女工人岗": FEMALE_WORKER, "原50": FEMALE_WORKER, "女50": FEMALE_WORKER,
     "50岁女职工": FEMALE_WORKER,
+    # 灵活就业（按女干部规则、不分男女）
+    "flexible": FLEXIBLE, "灵活就业": FLEXIBLE, "灵活就业人员": FLEXIBLE,
+    "灵活就业人员身份": FLEXIBLE, "自由职业": FLEXIBLE, "自由职业者": FLEXIBLE,
+    "个体": FLEXIBLE, "个体户": FLEXIBLE, "个体工商户": FLEXIBLE,
+    "无雇工": FLEXIBLE, "无雇工的个体工商户": FLEXIBLE,
+    "非全日制": FLEXIBLE, "新业态": FLEXIBLE, "新型就业形态": FLEXIBLE,
     # 注意：「女职工」单独出现是歧义的（原55 / 原50 都叫女职工）→ 不映射，交由程序追问
 }
 
@@ -118,48 +135,45 @@ def normalize_category(cat: Optional[str]) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # 用户原话 → 人员类别（程序兜底）
 # ---------------------------------------------------------------------------
-# 明确带「女」的强特征词：命中即定性，不需要再问
-_STRONG_WORKER = ("女工人", "女工人岗", "原50", "女50", "50岁女职工", "50岁退休")
-_STRONG_CADRE = ("女干部", "女管理", "女技术人员", "女专业技术",
-                 "原55", "女55", "55岁女职工", "55岁退休")
-_STRONG_MALE = ("男职工", "男性", "男士")
+# 类别名 → 原话里的写法（**只收用户直接说出的类别名**）
+#
+# 边界（2026-12-07 公子宇：「不要写规则，用语义覆盖」「模型没法自己识别吗」）：
+#   「我是灵活就业的」「我是女工人」= 用户**直接说出类别名** → 程序认（纯枚举匹配）
+#   「我自己在交社保」「跑网约车」「在工厂打工」「坐办公室」= 需要**推断**的
+#     行为 / 岗位描述 → 一律交模型按语义判，程序不猜。
+#   程序猜错是**静默错误**（男性灵活就业被算成 60→63，差 5 岁且看着完全正常），
+#   宁可模型漏抽时再问一句。判据全在 config['system']['extract_retire_system']。
+#
+# 灵活就业排第一：它**与性别正交**，晚判就会被「女」「男」带跑偏。
+_CATEGORY_WORDS = (
+    (FLEXIBLE, ("灵活就业", "自由职业", "个体户", "个体工商户", "无雇工",
+                "非全日制", "新业态", "新型就业形态")),
+    (FEMALE_WORKER, ("女工人", "女工人岗", "原50", "女50", "50岁女职工", "50岁退休")),
+    (FEMALE_CADRE, ("女干部", "女管理", "女技术人员", "女专业技术",
+                    "原55", "女55", "55岁女职工", "55岁退休")),
+    (MALE, ("男职工", "男性", "男士")),
+)
 
 
 def category_from_text(text: Optional[str], gender: Optional[str] = None):
-    """从用户**原话**里判定人员类别（抽取层没给出来时的程序兜底）。
+    """从用户**原话**里找类别名 —— 模型漏抽时的最末兜底。
 
-    用户常常直接回一句「女工人」「我是女干部」就把这项答了，模型若漏抽，
-    程序必须自己认出来，不能反过来再问一遍「是干部还是工人」。
+    ⚠️ **只做类别名匹配，不做语义推断**（2026-12-07 收窄）：
+       原来这里有「自己交社保」正则和岗位词表（工厂/车间/坐办公室），
+       那是程序在和模型抢判断权 —— 模型判对了它还会无条件覆盖回去。
+       这类行为/岗位描述现在**只由模型按提示词判**，程序不猜。
 
-    优先级：明确带性别的强特征词 > 结合已知性别的弱特征词。
-    「女」「女职工」「管理岗」这类**不含性别**或**有歧义**的说法不单独定性
-    （原 55 / 原 50 都叫女职工），继续交由程序追问，避免猜错。
+    「女」「女职工」「管理岗」这类**有歧义**的说法不单独定性
+    （原 55 / 原 50 都叫女职工），继续追问。
+
+    gender 参数保留仅为兼容旧调用点，**不参与判定**。
     """
     if not text:
         return None
     t = str(text)
-    for kw in _STRONG_WORKER:
-        if kw in t:
-            return FEMALE_WORKER
-    for kw in _STRONG_CADRE:
-        if kw in t:
-            return FEMALE_CADRE
-    for kw in _STRONG_MALE:
-        if kw in t:
-            return MALE
-    # 弱特征词（不带性别的岗位说法）：只有在已知性别时才敢定性。
-    # 用户常回一句「在工厂打工」「坐办公室」来回答「干部还是工人」，
-    # 这类**岗位描述**必须能落到类别上，不能反过来再问一遍。
-    if gender == "female":
-        if re.search(r"工人|一线|生产|车间|工厂|厂里|打工|流水线|操作工|普工|"
-                     r"打螺丝|计件|体力", t):
-            return FEMALE_WORKER
-        if re.search(r"干部|管理|技术|行政|办公室|机关|事业单位|公务员|"
-                     r"文员|职员|教师|医生|护士|会计|工程师|坐班", t):
-            return FEMALE_CADRE
-    elif gender == "male":
-        if re.search(r"男|先生", t):
-            return MALE
+    for cat, words in _CATEGORY_WORDS:
+        if any(w in t for w in words):
+            return cat
     return None
 
 

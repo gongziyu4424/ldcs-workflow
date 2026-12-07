@@ -230,6 +230,54 @@ _TOPIC_SCOPE_LINE = (
 )
 
 
+# ============================================================
+# 顺带识别户籍（所有非户籍支线的抽取器都挂这一段）
+# ============================================================
+# 为什么要有这段：用户会在**任何**支线里报户籍 —— 截图实例（2026-12-04）：
+# 退休时间支线里说「91年的深圳人，男性」，抽出出生年份/性别/类别，
+# 户籍却是空的；之后走领取地支线又要重新问一遍「户籍在哪个省市」。
+# 用户的诉求是「说过就记住，别的业务不再反问」。
+#
+# 两条必须守住的边界（这段文字就是防它俩）：
+#   ① 不能因为前面有地名就往户籍上套 —— 「想领深圳退休金」「在深圳交了8年」
+#      说的是**领取地 / 参保地**，不是户籍；
+#   ② 省外只认到省（市码留 null），因为判定分支只看「广东省内 / 省外」。
+#
+# 2026-12-04 改版（公子宇追问「模型判断不了语义吗」之后）：
+#   旧写法是让模型答一道**二元判断题**——「这个词算不算户籍？算就填 city」。
+#   这题对模型无解：句子里有「深圳」、字段叫 city、枚举里也确实有 shenzhen，
+#   不填反而显得不负责。所以它「抽错」不是看不懂，是**没理由不填**。
+#   现在改成**角色标注**（模型的强项）+ **原话依据**（程序可核对）：
+#     "places": [{"text": "深圳", "role": "benefit", "quote": "我想在深圳退休"}]
+#   角色标对了，程序才采信；标错了 quote 也对不上，程序能当场驳回。
+#   ⚠️ 顺带把 30 个省码 / 21 个市码枚举从提示词里删了 —— 枚举本身就是诱导，
+#      而且「中文→code」是确定性查表，该由 city.name_to_code() 做，不该让模型背。
+_HUJI_SIDECAR = """
+
+【顺带标注地名角色（每一轮都要看，与本任务字段并行）】
+原话里只要出现**地名**（省 / 市 / 地域俗称），就把它在这一句里的**角色**标出来，
+放进 places 数组；没有地名就给空数组 [] （键不要省，别填 null）：
+  "places": [{"text": 地名, "role": 角色, "quote": 依据片段}]
+role 只能取这四个值（不许自创）：
+  · huji     户籍 / 籍贯 / 老家 / 出生地归属 ——「我是深圳人」「户口在湖南」「老家潮州」「我是深圳的」
+  · insured  参保地 / 缴费地 ——「在深圳交了 8 年」「深圳参保过」「广东缴满 10 年」
+  · benefit  领取地 / 退休地 ——「想在深圳退休」「领深圳的养老金」「退休金在哪领」
+  · work     工作地 / 居住地 ——「在深圳上班」「住在深圳」
+quote 必须是**用户原话里连续的一段**（不许改写、不许拼接、不许自己造），2~20 字。
+⚠️ 拿不准就把 role 填 null 或者干脆不放这一条 —— **宁可标不出，也不要标错**：
+   标错 role 会把用户早先说过的户籍顶掉，比不标严重得多。
+⚠️ 只标句子字面说出来的角色，**不要顺着当前话题脑补**：
+   本轮在问「户籍在哪」，用户答「深圳」→ role=huji；
+   本轮在问「最后在哪参保」，用户答「深圳」→ role=insured；
+   同一句「我是深圳的」，在问户籍时算 huji，在问参保地时算 insured。
+省外只标到省（「江西九江」→ text="江西", role 按语义）；省外市名不参与任何判定。"""
+
+
+def _with_huji_sidecar(system_text: str) -> str:
+    """给非户籍支线的抽取 system 追加「顺带识别户籍」段。"""
+    return system_text + _HUJI_SIDECAR
+
+
 def wrap_user_text(user_text: str, topic: str | None = None) -> str:
     """把「当前在问什么」贴在用户原话前，作为抽取器的语境。
 
@@ -260,25 +308,29 @@ def extract_huji_messages(user_text: str, topic: str | None = None) -> list[dict
 
 
 def extract_gender_age_messages(user_text: str, topic: str | None = None) -> list[dict]:
-    """性别年龄抽取：性别、首次参保年龄、出生年份、省内累计年限。"""
+    """性别年龄抽取：性别、首次参保年龄、出生年份、省内累计年限。
+
+    system 挂了「顺带识别户籍」段：用户常在报年龄的同时说「我是肇庆人」，
+    说过就该记住，别等领取地支线再问一遍。
+    """
     return [
-        {"role": "system", "content": _extract_ga_system()},
+        {"role": "system", "content": _with_huji_sidecar(_extract_ga_system())},
         {"role": "user", "content": wrap_user_text(user_text, topic)},
     ]
 
 
 def extract_retire_messages(user_text: str, topic: str | None = None) -> list[dict]:
-    """退休测算抽取：出生年月 + 人员类别。"""
+    """退休测算抽取：出生年月 + 人员类别（顺带识别户籍）。"""
     return [
-        {"role": "system", "content": _extract_retire_system()},
+        {"role": "system", "content": _with_huji_sidecar(_extract_retire_system())},
         {"role": "user", "content": wrap_user_text(user_text, topic)},
     ]
 
 
 def extract_unemp_messages(user_text: str, topic: str | None = None) -> list[dict]:
-    """失业金抽取：缴费月数、离职情形码、是否已办失业登记。"""
+    """失业金抽取：缴费月数、离职情形码、是否已办失业登记（顺带识别户籍）。"""
     return [
-        {"role": "system", "content": _extract_unemp_system()},
+        {"role": "system", "content": _with_huji_sidecar(_extract_unemp_system())},
         {"role": "user", "content": wrap_user_text(user_text, topic)},
     ]
 

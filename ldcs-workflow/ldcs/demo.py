@@ -2,9 +2,8 @@
 
 用法（默认 mock 模式，无需任何 key）：
     python -m ldcs.demo
-真实 LLM 模式（阿里云百炼 Token Plan）：
-    LLM_MODE=openai LLM_BASE_URL=https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1 \
-    LLM_API_KEY=sk-sp-xxx LLM_MODEL=qwen3.6-plus python -m ldcs.demo
+真实 LLM 模式（任意 OpenAI 兼容接口，地址/密钥/模型名见 .env.example）：
+    LLM_MODE=openai LLM_BASE_URL=... LLM_API_KEY=... LLM_MODEL=... python -m ldcs.demo
 """
 import sys
 import os

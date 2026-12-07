@@ -11,7 +11,9 @@
 """
 import json
 import re
+from functools import lru_cache
 
+from . import city as citymod
 from . import config, prompts
 from .flow_default import DEFAULT_FLOW, TERMINAL_ACTIONS, get_default_flow
 from .llm import (
@@ -25,18 +27,24 @@ from .state import (
 )
 
 # 意图正则（与 nodes.intent_hit 同一来源，避免循环 import 故内联）
-_INTENT_RE = re.compile(
-    r"(广州.{0,12}(退休金|养老金|退休|领取|待遇))|(领取地|在广州退休|退休在哪|异地参保|领取养老金)"
-    # 「想领/能不能领退休金·养老金」这类没提具体城市的诉求，同样属于领取地测算
-    r"|((领|拿|享受|要|想).{0,6}(退休金|养老金|养老待遇))"
-    r"|((退休金|养老金).{0,8}(怎么|如何|在哪|哪里|能不能|可以|多少))"
-)
+# ⚠️ 里面带**本市名**（模板写「深圳」）。城市可切换（见 ldcs/city.py），
+#    所以不能编译成模块级常量，否则切成深圳后「在深圳退休」这句话就认不出来了。
+@lru_cache(maxsize=8)
+def _intent_re(local: str):
+    return re.compile(
+        rf"({local}.{{0,12}}(退休金|养老金|退休|领取|待遇))|(领取地|在{local}退休|退休在哪|异地参保|领取养老金)"
+        # 「想领/能不能领退休金·养老金」这类没提具体城市的诉求，同样属于领取地测算
+        r"|((领|拿|享受|要|想).{0,6}(退休金|养老金|养老待遇))"
+        r"|((退休金|养老金).{0,8}(怎么|如何|在哪|哪里|能不能|可以|多少))"
+    )
 
 # 退休时间测算意图：问「什么时候/几岁能退休」这类「退休时间」问题
-# 注意：必须优先于领取地意图判定——「我什么时候能在广州退休」问的是时间，走本支线
+# 注意：必须优先于领取地意图判定——「我什么时候能在深圳退休」问的是时间，走本支线
+# ⚠️「退休的时间」中间常夹一个「的」（2026-12-07 实测被漏判成无关），
+#    所以允许 0-2 个字间隔，不要写成紧邻。
 _RETIRE_INTENT_RE = re.compile(
     r"(什么时候|什么时间|何时|哪一年|哪年|几岁|多大岁数|多大|多少岁|几年后).{0,8}退休"
-    r"|退休(时间|年龄)"
+    r"|退休.{0,2}(时间|年龄)"
     r"|(延迟退休|退休延迟|延迟到)"
 )
 
@@ -47,7 +55,11 @@ _UNEMP_INTENT_RE = re.compile(
 )
 
 _CITY_CN = {
-    "guangzhou": "广州", "zhaoqing": "肇庆", "foshan": "佛山", "shenzhen": "深圳",
+    # ⚠️ 这里是「城市 code → 中文名」的全量表，**不是**「哪个是本市」的判定
+    #    （本市由 city.local_code() 决定，别在这张表里找答案）。
+    #    shenzhen/shenzhen 两个 code 都要有正确的中文名：
+    #    切到深圳后，「深圳」只是省内其他市，必须能显示成「深圳」而不是串成本市。
+    "shenzhen": "深圳", "shenzhen": "深圳", "zhaoqing": "肇庆", "foshan": "佛山",
     "dongguan": "东莞", "shaoguan": "韶关", "zhuhai": "珠海", "huizhou": "惠州",
     "zhongshan": "中山", "jiangmen": "江门", "shantou": "汕头", "zhanjiang": "湛江",
     "qingyuan": "清远", "meizhou": "梅州", "shanwei": "汕尾", "heyuan": "河源",
@@ -67,7 +79,7 @@ def intent_hit(text: str) -> bool:
     仅用于规则层兜底（mock 模式 / 模型判不出来时），**不是主判定**：
     真模型走 classify_intent_messages 按语义判，正则一定漏。
     """
-    return bool(_INTENT_RE.search(text or ""))
+    return bool(_intent_re(citymod.name()).search(text or ""))
 
 
 def retire_intent_hit(text: str) -> bool:
@@ -137,8 +149,175 @@ def _seed_retire(state: dict) -> dict:
 
 
 # ============================================================
-# 用户「改口纠正」：任意环节都能带着新值回到该字段所属支线重跑
+# 顺带识别的户籍：任何支线说了就记下来（不再重复问）
 # ============================================================
+# 背景（2026-12-04 公子宇截图）：退休时间支线里用户说「91年的深圳人，男性」，
+# 出生年份/性别/类别都抽到了，**户籍却是空的**；等之后走领取地支线，
+# 程序又把「户籍在哪个省市」问了一遍 —— 用户明确要求：
+# 「对话期间说过户籍地，就要提参；别的工具用到该参数时，说过了就不再反问」。
+#
+# 做法：三条非户籍支线的抽取器都挂了「顺带识别户籍」段（prompts._HUJI_SIDECAR），
+# 这里只负责把结果**补记**进 state。和户籍支线自己那条抽取的区别：
+#   · 不消耗重试配额、不改 stage —— 他是在办别的事时顺口报的户籍，
+#     不能因为这一句就把流程拽回户籍链；
+#   · 值不合法（模型返回中文或臆造 code）就当没抽到，绝不让脏值进判定层。
+# 合法 code 与 prompts 里给模型的枚举**同源**，加城市/省份要两边一起加。
+_VALID_PROVINCE_CODES = frozenset({
+    "guangdong", "hunan", "jiangxi", "guangxi", "hubei", "sichuan", "fujian",
+    "zhejiang", "jiangsu", "anhui", "hainan", "guizhou", "yunnan", "shaanxi",
+    "gansu", "qinghai", "ningxia", "xinjiang", "xizang", "innermongolia",
+    "heilongjiang", "jilin", "liaoning", "shanxi", "hebei", "henan", "shandong",
+    "beijing", "shanghai", "tianjin", "chongqing",
+})
+_VALID_GD_CITY_CODES = frozenset({
+    "shenzhen", "shenzhen", "zhaoqing", "foshan", "dongguan", "shaoguan",
+    "zhuhai", "huizhou", "zhongshan", "jiangmen", "shantou", "zhanjiang",
+    "qingyuan", "meizhou", "shanwei", "heyuan", "yangjiang", "maoming",
+    "chaozhou", "jieyang", "yunfu",
+    # 地域俗称：判定时按「省内非本市」处理，等价于一个市代码
+    "chaoshan", "yuedong", "yuexi", "yuebei", "kejia",
+})
+
+
+# 户籍归属线索：quote 里必须有这些，才算「这句话在说户籍」
+_HUJI_OWN_RE = re.compile(r"(户籍|户口|籍贯|老家|祖籍|出生地)")
+
+
+def _norm_for_match(s: str) -> str:
+    """去掉空白与中英标点，用于「原话是否包含这段」的宽松比对。
+
+    模型给的 quote 常把逗号顿号省掉或补上，严格子串比对会误杀真依据。
+    """
+    return re.sub(r"\s+|[，。！？、；：,.!?;:（）()\[\]【】\"'“”‘’]", "", s or "")
+
+
+def _quote_in_text(quote: str, text: str) -> bool:
+    """quote 是否真是用户本轮原话里的一段（编造的不算）。"""
+    q = (quote or "").strip()
+    if not q or not text:
+        return False
+    if q in text:
+        return True
+    return _norm_for_match(q) in _norm_for_match(text)
+
+
+def _quote_says_huji(quote: str, place: str) -> bool:
+    """quote 这段字面是不是在讲**归属**（户籍/户口/籍贯/老家/我是XX人）。
+
+    这道是防「模型把 role 标成 huji、但引的依据是『我想在深圳退休』」——
+    角色标错时，依据本身就能把它戳穿。
+    """
+    q = (quote or "").strip()
+    p = (place or "").strip()
+    if not q or not p:
+        return False
+    if _HUJI_OWN_RE.search(q):
+        return True
+    return any(pat in q for pat in (
+        f"{p}人", f"{p}本地", f"{p}户籍", f"我是{p}", f"我{p}的",
+    ))
+
+
+# 最近一次 sidecar 的驳回明细 [(地名, role, 理由)] —— 排障与测试断言用，不是业务状态
+_SIDECAR_TRACE: list = []
+
+
+def _merge_huji_sidecar(state: dict, out: dict, user_text: str = "") -> bool:
+    """把抽取器「顺带标注」到的户籍落进 state。返回是否有变化。
+
+    只做**补记**：不写 stage、不算 progress、不碰重试配额。
+
+    ⚠️ 2026-12-04 起改成**角色采信**，四道闸门缺一条都会被误抽污染：
+      ① 只认 role == "huji" —— 领取地 / 参保地 / 工作地一律不写户籍；
+      ② quote 必须是本轮原话的一部分 —— 模型编的依据直接驳回；
+      ③ quote 字面得真在讲归属 —— 挡住「role 标错、依据却是『我想在深圳退休』」；
+      ④ 户籍已有值时**只补空不覆盖**，除非本轮带改口词（说错 / 其实 / 改成…）。
+
+    为什么加这么严：旧版只看 code 合不合法，结果「我在深圳交了8年」一旦被抽成
+    户籍，会**静默覆盖**用户早说过的「湖南」，还把 branch 清空重算 —— 分支歪了
+    而用户完全看不出来。程序挡住的不该只是错字，还得是错话。
+    """
+    global _SIDECAR_TRACE
+    if not isinstance(out, dict):
+        return False
+    places = out.get("places")
+    if not isinstance(places, list) or not places:
+        _SIDECAR_TRACE = []
+        return False
+
+    rejects: list = []
+    picked: tuple | None = None
+    for item in places:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        role = role.strip().lower() if isinstance(role, str) else ""
+        text = item.get("text") if isinstance(item.get("text"), str) else ""
+        quote = item.get("quote") if isinstance(item.get("quote"), str) else ""
+        if role != "huji":
+            rejects.append((text, role or "-", "role 不是 huji"))
+            continue
+        if not text:
+            rejects.append(("", role, "没给地名"))
+            continue
+        if not _quote_in_text(quote, user_text):
+            rejects.append((text, role, f"quote 对不上原话：{quote!r}"))
+            continue
+        if not _quote_says_huji(quote, text):
+            rejects.append((text, role, f"quote 不在讲归属：{quote!r}"))
+            continue
+        picked = (text, quote)
+        break
+
+    if picked is None:
+        _SIDECAR_TRACE = rejects
+        return False
+
+    place_text, quote = picked
+    mapped = citymod.name_to_code(place_text)
+    prov, cty = mapped.get("province"), mapped.get("city")
+    if not prov and not cty:
+        # 模型给的地名不在白名单（最常见是省外市名：「江西九江」给了「九江」）——
+        # 依据既然已经确认在讲户籍，就从依据里回退找**省名**，别把整条信息丢掉。
+        # 只在 quote 内找（比原话更精准），找到省名就只落省，市码留空。
+        for cand in sorted(list(citymod.PROVINCE_CODES) + list(citymod.PLACE_CODES),
+                           key=len, reverse=True):
+            if cand and cand in quote:
+                mapped = citymod.name_to_code(cand)
+                prov, cty = mapped.get("province"), mapped.get("city")
+                if prov or cty:
+                    break
+    if not prov and not cty:
+        rejects.append((place_text, "huji", "地名不在白名单，依据里也没找到省"))
+        _SIDECAR_TRACE = rejects
+        return False
+
+    # ④ 已经有户籍 → 只补空不覆盖。用户真要改口会带「说错/其实/改成」这类词，
+    #    那条路本来就是 corrections 的职责，不靠 sidecar 顺手改。
+    if (state.get("province") or state.get("city")) and not _CORRECTION_CUE.search(user_text or ""):
+        rejects.append((place_text, "huji", "户籍已有值，只补空不覆盖"))
+        _SIDECAR_TRACE = rejects
+        return False
+
+    changed = False
+    if prov and prov != state.get("province"):
+        state["province"] = prov
+        changed = True
+    if cty and cty != state.get("city"):
+        state["city"] = cty
+        changed = True
+    # 换到省外还把旧的本省市留着 → 判定层会拿旧市去判「省内」，必须清掉
+    if prov and prov != "guangdong" and state.get("city"):
+        state["city"] = None
+        changed = True
+    if changed:
+        # 户籍变了 → 之前算出来的分支作废，下次判分支时按新户籍重算
+        state["branch"] = None
+    _SIDECAR_TRACE = rejects
+    return changed
+
+
+
 # 可被纠正的槽位 → (取值方式, 所属支线)
 # 支线 huji=户籍链 / ga=性别年龄链 / retire=退休时间链
 _CORRECTABLE = {
@@ -167,10 +346,13 @@ _GENDER_CUE = re.compile(r"(性别|男的|女的|男性|女性)")
 _RETIRE_CUE = re.compile(r"(退休|出生|生日|年月|人员类别|男职工|女干部|女工人)")
 _UNEMP_CUE = re.compile(r"(失业|失业金)")
 # 「缴了 5 年」「缴费 18 个月」这类**没指名险种**的缴费时长改口。
-# 有养老语境（广州 / 省内 / 养老 / 领取地）时，它属于领取地支线的「省内累计年限」，
+# 有养老语境（深圳 / 省内 / 养老 / 领取地）时，它属于领取地支线的「省内累计年限」，
 # 不能算成失业金缴费；没有养老语境才按失业金支线改（见 _PENSION_CUE）。
 _PAID_YEARS_CUE = re.compile(r"缴(费|纳|了|交|过)?\s*\d+\s*(年|个月|月)")
-_PENSION_CUE = re.compile(r"(养老|退休金|领取地|待遇领取|广州|省内|社保)")
+@lru_cache(maxsize=8)
+def _pension_cue(local: str):
+    """养老语境线索。带本市名，所以按城市名缓存构建（不能写成模块常量）。"""
+    return re.compile(rf"(养老|退休金|领取地|待遇领取|{local}|省内|社保)")
 # 「参保/缴费情况」线索 —— 只说了「我说错了，是 2016 年参保的，那时 25 岁」时，
 # 命中的是这条：改的是**领取地支线的首次参保年份/年龄**，不是退休支线的出生年月。
 # 没有它，这类改口会落到 followup，用户改了等于没改（面板仍显示旧值）。
@@ -219,10 +401,13 @@ _EXTRACT_NODE = {
 # 这类内容即使**单独出现**（如首轮只说「女生」，或接着说「65 年的」）也绝不能
 # 判成答非所问 —— 他在讲自己社保相关的情况，只是还没说要办什么，
 # 属于「想办业务但信息不全」，应当接住并正常开场引导。
-_SELF_INFO_CUE = re.compile(
-    r"(男|女|先生|女士|岁|出生|生日|参保|缴费|社保|养老|退休|工龄|年限|"
-    r"户口|户籍|籍贯|广东|广州|省外|省内|市|县|区|"
-    r"工人|干部|管理岗|技术岗|工厂|车间|流水线|办公室|事业单位|公务员|在职|单位)")
+@lru_cache(maxsize=8)
+def _self_info_cue(local: str):
+    """「用户在讲自己的社保信息」线索。含户籍地名，按城市名构建。"""
+    return re.compile(
+        r"(男|女|先生|女士|岁|出生|生日|参保|缴费|社保|养老|退休|工龄|年限|"
+        rf"户口|户籍|籍贯|广东|{local}|省外|省内|市|县|区|"
+        r"工人|干部|管理岗|技术岗|工厂|车间|流水线|办公室|事业单位|公务员|在职|单位)")
 # 真正的闲聊 / 无关内容（问天气、聊吃饭、娱乐等）：命中就仍按答非所问处理。
 _SMALL_TALK_CUE = re.compile(
     r"(天气|气温|下雨|下雪|几号|几点了|星期|吃饭|吃了没|吃了吗|笑话|故事|"
@@ -262,8 +447,10 @@ def _coerce_slot(kind: str, v):
             return bool(v)
         return None
     if kind == "category":
-        from .retire_calc import category_from_text
-        return normalize_category(v) or category_from_text(str(v))
+        # 模型返回的纠正值：只做**别名归一**（英文码 / 中文类别名 → 标准码）。
+        # 不再走 category_from_text —— 那是「从整句话推断」，模型已经判过了，
+        # 程序再判一遍等于抢判断权（2026-12-07）。
+        return normalize_category(v)
     return None
 
 
@@ -332,9 +519,13 @@ def _apply_corrections(state: dict, corr) -> list:
         applied.append(k)
     # 性别被改口时联动人员类别：改成男 → 类别即男职工；
     # 由男改成女 → 原「男职工」作废，重新按干部/工人问
+    # ⚠️ **灵活就业不受性别联动影响**（2026-12-07）：它和男女是两条正交的轴，
+    # 男性灵活就业是 55→58，不是男职工的 60→63。无条件设 male 会错算 5 年。
     if "gender" in applied:
         cat = normalize_category(state.get("retire_category"))
-        if state["gender"] == "male":
+        if cat == "flexible":
+            pass                      # 灵活就业已定性，性别不参与计算
+        elif state["gender"] == "male":
             state["retire_category"] = "male"
         elif cat == "male":
             state["retire_category"] = None
@@ -364,11 +555,42 @@ def _collect_corrections(state: dict, corr, user_text: str = "") -> list:
     """
     corr = _drop_misread_birth_year(corr, user_text)
     corr = _drop_misread_huji(corr, user_text, state)
+    corr = _drop_misread_paid_months(corr, user_text, state)
     applied = _apply_corrections(state, corr)
     if applied:
         prev = [c for c in (state.get("corrected") or []) if c not in applied]
         state["corrected"] = prev + applied
     return applied
+
+
+def _drop_misread_paid_months(corr, user_text: str, state: dict):
+    """挡掉「欠薪月数被当成缴费时长改口」。
+
+    corrections 是**覆盖写回**，不做合并，天然绕开 `_run_extract` 里那道
+    「只许改大」的闸门 —— 所以这条路径必须自己再挡一次，否则模型只要把
+    一句陈述误判成「用户在更正缴费时长」，闸门就形同虚设。
+
+    真实故障（2026-12-03 公子宇截图，线上）：先答「交了三年多」=36 个月，
+    第三轮说「算起来是我提的离职，但公司欠了我三个月工资，一直不给」，
+    模型偶尔把这句读成「缴费时长更正为 3 个月」→ 面板显示 3 个月、
+    结论变成「累计缴费 3 个月，未满 1 年」。同一句话重跑十次，能不能复现取决于
+    模型这一轮怎么理解，属于偶发。
+
+    口径：**改小必须有改口词**（说错 / 其实 / 不对 …）。
+    corrections 本来的语义就是「用户改口」，没有改口线索就不该走这条路。
+    改大一律放行（补缴、少报了几个月，都是真的）。
+    """
+    if not isinstance(corr, dict):
+        return corr
+    if "unemp_paid_months" not in corr:
+        return corr
+    new_v = _coerce_slot("int", corr.get("unemp_paid_months"))
+    old_v = state.get("unemp_paid_months")
+    if new_v is None:
+        return corr
+    if old_v is not None and new_v < old_v and not _CORRECTION_CUE.search(user_text or ""):
+        corr = {k: v for k, v in corr.items() if k != "unemp_paid_months"}
+    return corr
 
 
 def _insured_year_misread(text: str) -> bool:
@@ -396,7 +618,7 @@ def _drop_misread_birth_year(corr, user_text: str):
 # 用户在回答「第一次在广东省参保时…」时提到「广东省」，说的是**参保地**
 # （本工具的参保地本来就是广东），不是户籍；但抽取器会把它当成户籍改口
 # （corrections.province=guangdong，实测命中率最高 6/6），户籍被改成广东后
-# `fix_route` 又回户籍链分类 → 缺城市 → 回头问「您是广州户籍吗？」。
+# `fix_route` 又回户籍链分类 → 缺城市 → 回头问「您是深圳户籍吗？」。
 # 只有用户明确提「户口 / 户籍 / 籍贯」，或用「不是…」这类**否定自己先前答案**的
 # 措辞时，才算真的改户籍。
 _HUJI_WORD_RE = re.compile(r"(户口|户籍|籍贯)")
@@ -414,7 +636,7 @@ def _drop_misread_huji(corr, user_text: str, state: dict):
     t = user_text or ""
     # ⚠️ 「说错」二字命中**不足以**判成改户籍：他改的可能是**参保年限**
     # （「说错了，广东省内应该是 16 年」）—— 句子里带「广东省内参保 N 年」时，
-    # 这个「广东」是**参保地**，不能写回户籍，否则户籍被改成广东、回头问「您是广州户籍吗？」
+    # 这个「广东」是**参保地**，不能写回户籍，否则户籍被改成广东、回头问「您是深圳户籍吗？」
     if _HUJI_WORD_RE.search(t):
         return corr
     if _HUJI_ANSWER_WRONG_RE.search(t) and _gd_years_from_text(t) is None:
@@ -429,7 +651,7 @@ def _drop_misread_huji(corr, user_text: str, state: dict):
 def _k_route_correction(state, cfg):
     """extract 之后的统一回退口：用户改口了哪条支线的字段，就回到哪条支线重跑。
 
-    户籍决定走哪条支线（广州 / 省内非广州 / 省外），所以户籍一旦改口
+    户籍决定走哪条支线（深圳 / 省内非深圳 / 省外），所以户籍一旦改口
     必须回户籍链重新分类；其余按字段归属回对应链的「是否齐全」判定，
     齐全就直接往前走（出结论 / 重算），缺什么才问什么 —— 不再重复问已答过的项。
     """
@@ -471,9 +693,9 @@ def _correction_route_target(text: str):
     if _RETIRE_CUE.search(t):
         return "extract_retire"
     # 失业语境、或「缴了 5 年」这种没指名险种的缴费时长（且没提养老/领取地）
-    # → 按失业金支线改。说「我在广州缴了 8 年」属于省内累计年限，落到下面。
+    # → 按失业金支线改。说「我在深圳缴了 8 年」属于省内累计年限，落到下面。
     if _UNEMP_CUE.search(t) or (
-            _PAID_YEARS_CUE.search(t) and not _PENSION_CUE.search(t)):
+            _PAID_YEARS_CUE.search(t) and not _pension_cue(citymod.name()).search(t)):
         return "extract_unemp"
     # 「参保/缴费/年龄/岁/省内」这类**领取地支线**的字段：以前没有这条线索，
     # 「我说错了，是 2016 年参保的，那时 25 岁」会落到 followup → 改了等于没改，
@@ -503,7 +725,13 @@ def _k_route_intent(state, cfg):
     done = stage == "done"
     intent = classify_intent(text, stage_done=done)
     if intent == INTENT_RETIRE:
-        return "retire", _seed_retire(state)
+        # ⚠️ **先抽取再判齐全**，不能直接进反问节点。
+        # 2026-12-04 公子宇截图：用户一句「1988年的男性，是企业职工，什么时候退休」
+        # 已经把出生年份、性别、人员类别全给了，程序却直接反问
+        # 「出生年月具体是哪年哪月？您是男性还是女性？」—— 因为这条边指向 ask_retire，
+        # 这一轮**根本没调模型**（不是正则认不出，是压根没让模型看这句话）。
+        # 和失业金分支同一口径：陈述与诉求常在同一句里，先交给抽取器，缺什么才问什么。
+        return "extract_retire", _seed_retire(state)
     if intent == INTENT_UNEMP:
         # 先抽取再判：用户首轮可能已把缴费时长一并说了
         # （「我缴了3年失业金能领多少」→ 直接出结论，不该再反问一遍）
@@ -523,13 +751,32 @@ def _k_route_intent(state, cfg):
             return "extract_huji", {}
         return "followup", {}
     if intent == INTENT_LOCATION:
+        # 户籍已经说过了（前面在别的支线里报过，已被顺带记下）→ **不再反问**，
+        # 直接进抽取/齐全判定。用户的诉求原话（2026-12-04）：
+        # 「在其他工具中如果涉及到对应参数，之前说过了并提参了，后续就不需要再反问」。
+        if state.get("province"):
+            return "extract_huji", {}
+        # 否则**故意**先问、不先抽：首句里的地名经常是**领取地/参保地**而不是户籍。
+        #    「想领深圳退休金怎么操作」里的「深圳」说的是领取地，先抽会把户籍判成深圳，
+        #    后面整条分支就错了（比多问一句严重得多）。
+        #    真把户籍说清楚（「我户籍是广东深圳」）的情况，等下一轮答户籍时自然就抽到了。
         return "ask_huji", {}
     # 程序复核：模型把「女生」这类**本业务字段**判成答非所问时（他其实在回答
     # 性别/年龄/参保等问题，只是还没说要办什么），绝不能回「不在测算范围」把人踢走。
-    # 先把能抽到的字段记下来（跨支线各抽一次，避免他重复说），再正常开场问户籍。
-    if _SELF_INFO_CUE.search(text) and not _SMALL_TALK_CUE.search(text):
+    # 先把能抽到的字段记下来（性别年龄那一路自带「顺带标注地名角色」），再正常开场问户籍。
+    #
+    # ⚠️ 这里**不许**再顺手跑一次 huji 抽取（2026-12-04 实测踩到）：
+    #    户籍抽取器的前提是「这一轮用户在回答户籍问题」，它只做字面匹配；
+    #    在「我想在深圳退休，怎么操作」这种句子上跑它，会把**领取地**写成户籍，
+    #    整条分支当场判歪 —— 而且用户完全看不出来。
+    #    户籍交给 extract_huji（明确在问户籍时）和 sidecar（带角色校验）两条路就够了。
+    if _self_info_cue(citymod.name()).search(text) and not _SMALL_TALK_CUE.search(text):
         _run_extract({"kind": "gender_age"}, state)
-        _run_extract({"kind": "huji"}, state)
+        # 这一轮已经把户籍说清楚了（「我户籍是江西九江」被 sidecar 记下）→
+        # 再回「请问您户籍在哪个省市」就是没听他说话。直接进抽取/齐全判定，
+        # 多余的那次抽取换「不反问」，划算。
+        if state.get("province"):
+            return "extract_huji", {}
         return "ask_huji", {}
     return "off_topic", {}
 
@@ -679,6 +926,7 @@ _RETIRE_CAT_CN = {
     "male": "男职工",
     "female_cadre": "原 55 岁退休女职工",
     "female_worker": "原 50 岁退休女职工",
+    "flexible": "灵活就业人员",
 }
 
 
@@ -717,6 +965,13 @@ def _unemp_known_text(state):
     m = state.get("unemp_paid_months")
     if m is not None:
         parts.append(f"累计缴费 {_fmt_months_cn(int(m))}")
+    else:
+        # 只说了「哪一年入职」、还没说缴了多少个月 —— 这句是给模型看的参考，
+        # 让它别再问「您缴了多久」（等于没听他刚才说的话），直接问月数即可。
+        sy = state.get("unemp_start_year")
+        if sy:
+            # 给模型/兜底稿看的是一句**能直接说给用户听**的话，不要括号注释
+            parts.append(f"{sy}年入职")
     code = state.get("unemp_reason")
     if code:
         label = ("本人主动辞职" if code == VOLUNTARY_REASON
@@ -732,15 +987,22 @@ def _unemp_known_text(state):
     return "您" + "，".join(parts) + "。"
 
 
-def _unemp_ask_sentence(missing) -> str:
-    """按「还缺的第一项」拼一句现成问句 —— 兜底稿直接照说也不生硬，且一次只问一项。"""
+def _unemp_ask_sentence(missing, state=None) -> str:
+    """按「还缺的第一项」拼一句现成问句 —— 兜底稿直接照说也不生硬，且一次只问一项。
+
+    已经知道「哪一年入职」却还缺缴费月数时，别再问「您缴了多久」，那会像是没听他说话：
+    直接把年份说回去，只问月数（以及有没有断缴 —— 这决定能不能按连续缴算）。
+    """
     first = (list(missing) or [""])[0]
     if first.startswith("累计缴费"):
+        sy = (state or {}).get("unemp_start_year")
+        if sy:
+            # 年份已经在 {known}（「您2025年入职」）里说过了，这里不再重复一遍，
+            # 直接问月数 + 有没有断缴（断过就不能按连续缴算）
+            return "那失业保险缴到现在累计多少个月了？中间有没有断缴过？"
         return "请问您累计缴纳失业保险多久了？几年或几个月都可以。"
     if first.startswith("离职原因"):
         return "请问您这次是怎么离职的？是合同到期、单位裁员辞退，还是本人主动辞职？"
-    if first.startswith("是否已办理失业登记"):
-        return "请问您办理失业登记了吗？"
     return ""
 
 
@@ -897,7 +1159,7 @@ def _k_judge_age(state, cfg):
 
     条件一：性别 / 到龄（judge_qualify 程序判，阈值走 config）。
     条件二：**仅省外户籍**才追加 —— 在广东省内累计参保须满 other_prov_years_required
-            （默认 10 年）。这条只对 other_prov 有意义，广州户籍和省内其他市不查。
+            （默认 10 年）。这条只对 other_prov 有意义，深圳户籍和省内其他市不查。
 
     注意 gd_years 为 None 时**不算年限不足**：省内累计年数不是必收项，用户没说就
     不能用「没说」推断成「不够」。这是很容易写错的一处，会把没答的人误判为不合格。
@@ -937,10 +1199,14 @@ def _k_check_retire(state, cfg):
         if state.get("gender") == "male":
             upd["retire_category"] = "male"      # 已知男性：类别自动确定
         elif state.get("gender") == "female":
-            # 已知女性：只问干部/工人，别再把「男职工」列进去
-            missing.append("人员类别（女干部 / 女工人）")
+            # 已知女性：只问身份类别，别再把「男职工」列进去。
+            # 文案用「身份类别」而不是「人员类别（女干部 / 女工人）」——
+            # 括号里那串政策术语会被兜底稿原样念给用户（2026-12-07）。
+            missing.append("身份类别")
         else:
-            missing.append("人员类别（男 / 女干部 / 女工人）")
+            # 性别未知时**只问性别**：类别等性别定了再问（写在同一条问句里太绕，
+            # 而且「自己交社保 / 一线操作」这两种答法本身就能反推性别）
+            missing.append("性别")
     if not missing:
         return "ok", upd
     upd["retire_missing"] = missing
@@ -957,9 +1223,16 @@ def _k_check_retire(state, cfg):
 
 
 def _k_check_unemp(state, cfg):
-    """失业保险金：收集三个槽位 —— 累计缴费时长（月）、离职原因、失业登记+求职要求。
+    """失业保险金：只收两个槽位 —— 累计缴费时长（月）、离职原因。
 
-    「申领材料齐全」不在本程序判定范围（经办环节核验），所以不追问。
+    ⚠️ 「是否已办理失业登记」**不再追问**（公子宇 2026-12-03）：
+    它本来就是一道**可补救的手续**，不是资格；电话里问一遍、用户答「没办」，
+    也只是换一句「去办登记」，白占一轮对话。改成**在结论里一次性说清**
+    「需要办理失业登记，办了就能申领」——程序侧把 registered 留空，
+    由 `judge_unemp_eligibility` 判成「只差手续（pending）」，结论自然带上这句。
+    用户若主动提到登记情况，抽取层照样收（能判就直接算），只是不再问。
+
+    「申领材料齐全」不在本程序判定范围（经办环节核验），所以也不追问。
     **只问会话里真正还缺的那一项**：已经说过的绝不重复问。
     """
     missing = []
@@ -967,8 +1240,6 @@ def _k_check_unemp(state, cfg):
         missing.append("累计缴费时间（缴了多少年或多少个月）")
     if state.get("unemp_reason") is None:
         missing.append("离职原因（是合同到期、单位裁员辞退，还是本人主动辞职）")
-    if state.get("unemp_registered") is None:
-        missing.append("是否已办理失业登记")
     if not missing:
         return "ok", {}
     upd = {"unemp_missing": missing}
@@ -1009,7 +1280,7 @@ def _facts_for_branch(branch: str, state: dict) -> dict:
     """按分支准备结论话术要用的事实变量（供模板 format 填充）。
 
     为什么按分支给：三条分支的结论要讲的东西不一样，给多了模型会拿无关变量瞎发挥。
-      gz        广州市内，讲「最后参保地」即可，不需要户籍城市
+      gz        深圳市内，讲「最后参保地」即可，不需要户籍城市
       gd_other  要说出「您户籍在 XX 市」，所以给 city_cn
       other_*   省外，要讲年龄门槛与省内缴费年限两个条件，给性别/年龄/年限
 
@@ -1166,11 +1437,13 @@ def _build_say_scaffold(node_cfg: dict, state: dict) -> dict:
         _miss_txt = "、".join(_miss)
         # 若还有「他能直接答」的项（人员类别），答不上来那轮也顺带问一句
         _tail = ""
-        if "人员类别" in _miss_txt:
-            if state.get("gender") == "female":
-                _tail = "另外，您原来是 55 岁退休（女干部）还是 50 岁退休（女工人）？"
-            elif state.get("gender") is None:
-                _tail = "另外，请问您是男性还是女性？"
+        if "身份类别" in _miss_txt:
+            # 人话问法（公子宇 2026-12-07）：用户听不懂「女干部 / 女工人」，
+            # 只知道自己「是自己交社保」还是「单位上班」。
+            # 与 config._ASK_CATEGORY_CN 同源，改一处全改。
+            # 注意：这个场景实际落在 ask_retire_retry（不是 ask_retire_female），
+            # 所以 retry 的兜底稿必须带 {ask_tail}，否则这段算完就丢。
+            _tail = config._ASK_CATEGORY_CN
         facts = {
             "missing": _miss_txt or "无",
             "known": _retire_known_text(state),
@@ -1187,7 +1460,7 @@ def _build_say_scaffold(node_cfg: dict, state: dict) -> dict:
             "missing": "、".join(_miss) or "无",
             "known": _unemp_known_text(state),
             # 程序拼好的一句现成问句：兜底稿直接照说也不生硬
-            "ask_direct": _unemp_ask_sentence(_miss),
+            "ask_direct": _unemp_ask_sentence(_miss, state),
             # 「答不上来 / 反问怎么办」会换用共用兜底稿，它结尾带 {ask_tail}；
             # 失业金这条不需要再补问，给空串免得占位符原样漏进回复
             "ask_tail": "",
@@ -1241,6 +1514,16 @@ def _build_say_scaffold(node_cfg: dict, state: dict) -> dict:
     sc["forbidden_facts"] = list(ov.get("forbidden_facts")
                                 if ov.get("forbidden_facts") is not None
                                 else (cfg.get("forbidden_facts") or {}).get(fb_key, []))
+    # 退休结论（公子宇 2026-12-07 定稿口径）：只说法定退休年龄，**不许报哪年哪月退休、
+    # 不许讲原规定几岁**。模型手里有 retire_cn / original_retire_cn 两个具体年月，
+    # 光在提示词里写「不许说」是软的 —— 它看见数字就会嘴快，所以把实际算出的
+    # 「2051年2月」「2051年」都塞进禁语表：命中即整段换 fallback（正是新模板话术）。
+    if action == "conclusion_retire":
+        for _k in ("retire_cn", "original_retire_cn"):
+            _v = str((facts or {}).get(_k) or "")
+            for _cand in (_v, _v[:5]):          # 完整年月 + 只提年份的变体
+                if len(_cand) >= 4 and _cand not in sc["forbidden_facts"]:
+                    sc["forbidden_facts"].append(_cand)
     # hint override（模板，会 fmt）
     if ov.get("hint"):
         sc["hint"] = _fmt(ov["hint"], facts)
@@ -1274,7 +1557,7 @@ def _build_say_scaffold(node_cfg: dict, state: dict) -> dict:
 # 「当前在问什么」——抽取器是单轮的、不带对话历史，必须显式告诉它本轮处在哪个话题里，
 # 否则同一句原话会被按错误语境读。实测踩过：问「第一次在广东省参加养老保险时几岁」，
 # 用户答「哦，是广东省啊，看错了，是16年」，抽取器把「广东省」当成**户籍**纠正写进
-# corrections → 户籍从湖北被改成广东、流程跳回户籍支线，反过来问「您是广州户籍吗」。
+# corrections → 户籍从湖北被改成广东、流程跳回户籍支线，反过来问「您是深圳户籍吗」。
 # 话题按 kind（本次抽哪类字段 = 在问哪类问题）取：kind 就是抽取器本次干的事，最准。
 # 新增一条支线时，往这张表里补一行即可（不必再往 system 提示词里塞话题硬规则）。
 ASK_TOPIC = {
@@ -1488,13 +1771,19 @@ def _run_extract(node_cfg: dict, state: dict):
                 # 已知男性 → 类别即男职工；已知女性但没说干部/工人 → 保留 null 继续问
                 if gd == "male" and not state.get("retire_category"):
                     state["retire_category"] = "male"
-            # 程序兜底：用户直接回「女工人」「女干部」这类原话时，
-            # 模型偶尔会漏抽 category，这里用原话再判一次 —— 已经答过的项
-            # 绝不能再问一遍（「女工人」= 原50岁退休女职工）。
-            if not normalize_category(state.get("retire_category")):
-                _fallback_cat = category_from_text(user_text, state.get("gender"))
-                if _fallback_cat:
-                    state["retire_category"] = _fallback_cat
+            # 程序兜底（**只补空、只认类别名**，2026-12-07 收窄）：
+            #   · 模型给了类别 → 一律以模型为准，程序不再复核、绝不覆盖
+            #     （此前「命中灵活就业就无条件覆盖」会把模型判对的干部改成灵活就业）
+            #   · 模型没给 → 才从原话里找**类别名**（「女工人」「我是灵活就业」）
+            #   · 行为/岗位描述（自己交社保 / 跑网约车 / 在工厂打工）不在此列，
+            #     由模型按提示词判 —— 程序猜错是静默错误，宁可重问一句
+            # 「先说男、后说灵活就业」的改判由**模型**给出 category=flexible 完成，
+            # 上面 `if cat:` 写回时自然覆盖旧值。
+            if (not normalize_category(out.get("category"))
+                    and not normalize_category(state.get("retire_category"))):
+                _fb_cat = category_from_text(user_text)
+                if _fb_cat:
+                    state["retire_category"] = _fb_cat
             _rafter = (state.get("retire_birth_year"), state.get("retire_birth_month"),
                        state.get("retire_category"))
             state["retire_progress"] = _rafter != _rbefore
@@ -1510,18 +1799,48 @@ def _run_extract(node_cfg: dict, state: dict):
             msgs = prompts.extract_unemp_messages(user_text, topic=topic)
             out = parse_json(get_llm().chat(msgs))
             _ubefore = (state.get("unemp_paid_months"), state.get("unemp_reason"),
-                        state.get("unemp_registered"))
+                        state.get("unemp_registered"), state.get("unemp_start_year"))
+            # 「哪一年开始缴」≠「缴了几年」（2026-12-04 公子宇截图）：
+            # 「我是25年入职的」被折成 300 个月 → 结论「缴费25年，可领24个月57888元」，
+            # 一个 2025 年才入职的人当场被算成缴了二十五年。
+            # **识别交给模型**（提示词已写明这种年数是年份、paid_months 必须给 null），
+            # 程序只做一件事：模型说是哪一年 → 记下来；这一年存在时，
+            # 底下那层「原话兜底解析」**不许再跑**（它只会按字面把「25年」读成 25 年）。
+            _sy = out.get("start_year")
+            try:
+                _sy = int(_sy) if _sy is not None else None
+            except (TypeError, ValueError):
+                _sy = None
+            if _sy is not None and not (1980 <= _sy <= 2100):
+                _sy = None          # 脏值（模型把月数/乱码填进来）不收
+            if _sy is not None:
+                state["unemp_start_year"] = _sy
             # 合并语义：本轮没提到就保留旧值
             pm = out.get("paid_months")
-            if pm is None:
+            if pm is None and _sy is None:
                 # 程序兜底：模型漏抽时用原话再解析一遍（「3年」「18个月」…）
                 from .unemp_calc import paid_months_from_text
                 pm = paid_months_from_text(user_text)
             if pm is not None:
                 try:
-                    state["unemp_paid_months"] = int(pm)
+                    pm = int(pm)
                 except (TypeError, ValueError):
-                    pass
+                    pm = None
+            if pm is not None:
+                # ⚠️ 写回闸门（**不猜语义，只管业务不变量**）：
+                #    一个人的累计缴费时长只会随参保变长，不会因为换句话说就变短。
+                #    真实故障（2026-12-03 公子宇截图）：先答「交了三年多」→36，
+                #    下一轮答离职原因时说「公司欠了我三个月工资」，这 3 个月把 36 覆盖掉，
+                #    结论变成「累计缴费只有 3 个月，未满 1 年」。
+                #    「欠了三个月工资」到底算不算缴费时长，交给模型按语义判（提示词已写明）；
+                #    这道闸门只负责**不让已确认的值被悄悄改小** —— 真要改小，
+                #    用户一定会带改口词（说错/其实/不对…），那时走 corrections 覆盖。
+                _old_pm = state.get("unemp_paid_months")
+                if (_old_pm is not None and pm < _old_pm
+                        and not _CORRECTION_CUE.search(user_text or "")):
+                    pm = None
+                if pm is not None:
+                    state["unemp_paid_months"] = pm
             # 条件②离职原因：**模型按语义直接判「情形码」**（识别走模型），
             # 程序只做白名单校验；模型给不出码时才用原话词表兜底。
             # （2026-09-14 公子宇纠正：旧做法让模型「只许照抄原话、不许归类」，
@@ -1544,7 +1863,7 @@ def _run_extract(node_cfg: dict, state: dict):
             if reg is not None:
                 state["unemp_registered"] = bool(reg)
             _uafter = (state.get("unemp_paid_months"), state.get("unemp_reason"),
-                       state.get("unemp_registered"))
+                       state.get("unemp_registered"), state.get("unemp_start_year"))
             state["unemp_progress"] = _uafter != _ubefore
             state["unemp_in_context"] = bool(out.get("in_context"))
             # 答不上累计缴费时长 / 离职原因，或反问「这怎么查、去哪办」→ 追问时改用粤省事指引
@@ -1558,9 +1877,11 @@ def _run_extract(node_cfg: dict, state: dict):
             out = parse_json(get_llm().chat(msgs))
             _hbefore = (state.get("province"), state.get("city"))
             # 合并语义：没提到的保留旧值（同一会话不重置就要记住上下文）
-            if out.get("province"):
+            # ⚠️ 白名单：省外只认到省，模型给的省外地市（「jiujiang」）不许落库，
+            #    否则面板会显示一串拼音，判定层也不认这个 code。
+            if out.get("province") in _VALID_PROVINCE_CODES:
                 state["province"] = out.get("province")
-            if out.get("city"):
+            if out.get("city") in _VALID_GD_CITY_CODES:
                 state["city"] = out.get("city")
             _hafter = (state.get("province"), state.get("city"))
             state["huji_progress"] = _hafter != _hbefore
@@ -1574,6 +1895,12 @@ def _run_extract(node_cfg: dict, state: dict):
             # 用户改口纠正户籍：覆盖写回 + 由 fix_route 回户籍链重判
             state["extract_src"] = "huji"
             _collect_corrections(state, out.get("corrections"), user_text)
+        # ---- 顺带标注到的户籍（只在非户籍支线，户籍支线上面已经写过了）----
+        # 「91年的深圳人，男性」在退休支线里也要把户籍记下来，
+        # 否则之后走领取地支线会再问一遍「户籍在哪个省市」。
+        # 传 user_text 是为了核对 quote 是不是真出自本轮原话（防模型编依据）。
+        if kind != "huji":
+            _merge_huji_sidecar(state, out, user_text)
     except Exception:
         # 抽取失败：保留已收集的上下文，绝不把旧值清空
         # （同一会话不重置就要记住上下文；缺失项靠 None 自然触发重问）
@@ -1601,7 +1928,7 @@ def _run_tool(node_cfg: dict, state: dict):
         # 先判「能不能领」（条件①②③），够条件再算月数金额；条件④材料齐全由经办环节核验
         from .unemp_calc import calc_unemp
         try:
-            min_wage = int(config.get_config()["business"].get("unemp_min_wage", 2680))
+            min_wage = int(config.get_config()["business"].get("unemp_min_wage", 2700))
             state["unemp_result"] = calc_unemp(
                 state.get("unemp_paid_months"),
                 state.get("unemp_reason"),

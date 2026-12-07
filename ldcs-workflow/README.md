@@ -1,93 +1,83 @@
-# ldcs-workflow · 广州养老三项测算工作流
+# 养老三项测算工作流（深圳版）
 
-面向话务员/经办窗口的对话式测算工具，覆盖三个业务口径：
+面向话务员 / 经办窗口的对话式测算工具，覆盖三个业务口径：
 
-| 支线 | 说明 |
+| 支线 | 做什么 |
 |---|---|
-| 待遇领取地 | 按户籍、参保地、缴费年限判定在哪领养老金 |
-| 退休时间 | 依据 2025-01-01 起施行的渐进式延迟退休决定，算退休时点与该时点的最低缴费年限 |
-| 失业保险金 | 判定领取资格，算可领月数与总金额 |
+| 待遇领取地 | 按户籍、最后参保地、累计缴费年限，判定在哪领养老金 |
+| 退休时间 | 依据 2025-01-01 起施行的渐进式延迟退休决定，算退休时点及届时的最低缴费年限 |
+| 失业保险金 | 判定领取资格，算可领月数与金额 |
 
 形态是一套**数据驱动的对话流程引擎**：拓扑、话术、判定参数都可配置，改配置即时生效，不用改代码。
+
+## 深圳口径
+
+| 情形 | 判定规则 |
+|---|---|
+| 户籍就在本市（深圳） | 只看**最后参保地**是否在深圳，**不要求累计缴费年限** |
+| 户籍在广东省内其他市 | **本市累计缴满 5 年** + **最后参保地在本市**，两个条件都要 |
+| 户籍在省外 | 年龄门槛 + **广东省内累计缴满 10 年** + 退休前在本市参保 |
+
+- **最低缴费年限**是动态的：2029 年 12 月及以前 15 年，2030 年起每跨一整年 +6 个月，2039 年封顶 20 年。
+- **失业保险金** = 领取月数 × 最低工资标准 × 90%。深圳自 2026-09-01 起最低工资 **2700 元/月**，失业金 **2430 元/月**。数值在 `config.business.unemp_min_wage`，调口径改配置即可。
+- **灵活就业人员**按「原 55 岁退休」那套规则算（每 4 个月延迟 1 个月，封顶 58），**不分男女**。
+  三类认定：无雇工的个体工商户；未在单位参加基本养老保险的非全日制从业人员；
+  依托电商、网约车、送餐、快递物流等新业态平台就业且**未与平台建立劳动关系**的人员。
+  有单位、有劳动关系的（如快递公司正式员工）不算灵活就业。
 
 ## 设计要点
 
 - **识别与判定分层**。意图与槽位识别交给模型；配额、门槛、户籍规则、必含事实由程序硬判定。排查问题时先分清是哪一层坏了。
+- **人员类别以模型为准，程序不复核**。程序只做两件事：值域校验、格式归一。模型判了就不推翻——程序复核模型是这类系统最容易出的静默 bug（判错 3 岁，用户看着还挺正常）。
 - **业务口径只沉淀在程序与单测里**。提示词和流程图都不写规则，避免两处维护、互相打架。
-- **禁语表是硬的**，不是靠提示词叮嘱。关键结论必须包含的事实、绝对不能出现的事实，都由 `required_facts` / `forbidden_facts` 校验，模型说错就换成程序兜底稿。
-- **同一会话必须复用已收集信息**，绝不重问已经问到的。
+- **禁语表是硬的**，不是靠提示词叮嘱。关键结论必须包含的事实、绝对不能出现的事实，由 `required_facts` / `forbidden_facts` 校验，模型说错就换程序兜底稿。
+- **反问节点必须真的是问句**。`ask_*` 的回复若不含疑问词，整段换成兜底问句，防止模型在反问环节替程序宣布结论。
+- **同一会话复用已收集信息**，绝不重问已经问到的；会话落盘 `data/sessions/`，进程重启不丢。
 
-## 目录
-
-```
-server.py               HTTP + SSE 服务（演示台 + 配置页）
-ldcs_mcp.py             MCP server（stdio），把三项测算暴露成工具
-mcp_selftest.py         MCP 全链路自测（起子进程走 JSON-RPC）
-ldcs/
-  graph.py              每轮运行入口（委托 flow）
-  flow.py               流程执行器：节点类型、抽取、工具调用、话术组装
-  flow_default.py       默认拓扑（38 节点 / 64 边）与画布元数据
-  config.py             配置集中管理（DEFAULT_CONFIG + config/workflow.json 覆盖）
-  presets.py            话术覆盖层（default / agent_spec）
-  state.py              会话状态结构与分支分类
-  llm.py                模型接入（MockLLM 规则抽取 / OpenAI 兼容实现）
-  retire_calc.py        退休时间测算程序
-  unemp_calc.py         失业保险金测算程序
-  nodes.py / prompts.py 节点实现与提示词组装
-  test_cases.py         回归用例
-web/                    演示台前端（单页 + 画布编辑器）
-config/workflow.json    生效中的配置快照
-```
-
-## 快速开始
+## 运行
 
 ```bash
-pip install -r requirements.txt     # 只有 python-dotenv
-cp .env.example .env                # 不填也能跑，默认 mock 模式
-python server.py                    # → http://127.0.0.1:8787
+pip install -r requirements.txt
+python server.py          # 默认 :8787
 ```
 
-mock 模式用本地规则抽取，不联网不花钱，适合先跑通流程；真模型需要在 `.env` 里配 `LLM_MODE=openai` 与对应密钥。
+打开 `http://127.0.0.1:8787/` 是演示台，`/config` 是配置页。
+
+不建 `.env` 也能跑：默认 `LLM_MODE=mock`，用本地规则抽取，不联网、不花钱，适合先跑通流程。
+要接真实模型，复制 `.env.example` 为 `.env` 并填 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`。
 
 ## 测试
 
 ```bash
-# 流程回归（mock 模式，不花钱）
-LDCS_SKIP_DOTENV=1 LLM_MODE=mock python -m ldcs.test_cases
-
-# MCP 全链路
-python mcp_selftest.py
+python -m ldcs.test_cases    # 104 条对话回归
+python -m ldcs.test_city     # 18 条城市口径
+python -m ldcs.test_unemp    # 失业金金额/资格/原话解析
+python -m ldcs.test_retire   # 退休计算对照
+python mcp_selftest.py       # MCP 全链路自测
 ```
 
-改过提示词或 `required_facts` 之后，必须再用真模型跑一遍，确认没有触发兜底。
+全部用 mock 模式跑，不需要联网。
 
-## MCP 接入
+## 目录结构
 
-`ldcs_mcp.py` 是一个只用标准库的 stdio MCP server，暴露 5 个工具：
-
-| 工具 | 用途 |
+| 路径 | 职责 |
 |---|---|
-| `pension_chat` | 多轮问答，信息不全时一次只追问一句。后续轮次必须带 `session_id` |
-| `pension_status` | 只读查看某会话的进度与结论 |
-| `pension_reset` | 清空会话 |
-| `calc_retirement_time` | 无状态精确计算退休时间与最低缴费年限 |
-| `calc_unemployment_benefit` | 无状态精确计算失业金资格与金额 |
+| `ldcs/flow.py` | 流程执行器：节点注册、抽取节点、工具节点、话术骨架 |
+| `ldcs/flow_default.py` | 默认流程拓扑（节点 + 边） |
+| `ldcs/config.py` | 默认配置：提示词、话术、兜底稿、必含/禁语事实、业务参数 |
+| `ldcs/city.py` | 城市层：本地城市名与 code 的唯一出口、地名识别表、政策口径说明 |
+| `ldcs/state.py` | 会话状态与分支判定 |
+| `ldcs/llm.py` | 模型接入（mock / OpenAI 兼容）、必含事实与禁语校验 |
+| `ldcs/retire_calc.py` · `unemp_calc.py` | 两个计算程序 |
+| `ldcs/prompts.py` | 提示词拼装 |
+| `server.py` / `web/` | HTTP + SSE 服务、演示台、配置页 |
+| `ldcs_mcp.py` / `mcp_selftest.py` | MCP server（stdio）与全链路自测 |
+| `config/workflow.json` | 线上实际读取的配置快照 |
 
-客户端配置：
+## 配置
 
-```json
-{
-  "mcpServers": {
-    "ldcs": {
-      "command": "<python 绝对路径>",
-      "args": ["<仓库绝对路径>/ldcs_mcp.py"]
-    }
-  }
-}
-```
+配置页可选参数并即时生效。`config/workflow.json` 是落盘快照，**它整体覆盖 `config.py` 的默认值** —— 改了 `config.py` 里的提示词却没同步快照，线上就等于没改，这是排查「改了不生效」时要先看的一处。
 
-会话状态落在 `.mcp_sessions.json`（已在 .gitignore 中排除），跨进程重启可续。
+## 关于城市
 
-## 免责
-
-测算结果依据公开政策口径实现，仅供经办辅助参考，最终以社保经办机构核定为准。政策调整时需同步更新 `retire_calc.py` / `unemp_calc.py` 及其单测。
+本版本只服务深圳。`ldcs/city.py` 里仍然保留地名识别表（广州、东莞、佛山……），因为**深圳用户说「我广州户籍」是常见情形**，这属于「省内非本市户籍」分支，删了这句就识别不出来。剥离的是「其他城市作为默认城市」，不是「其他城市这个地名」。

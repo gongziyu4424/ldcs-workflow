@@ -1,9 +1,10 @@
-"""广州养老待遇领取地测算工作流 —— 状态定义 + 业务规则。
+"""深圳养老待遇领取地测算工作流 —— 状态定义 + 业务规则。
 
 v5：所有可配置项（业务阈值、提示词、必含事实）从 config 读，config 修改即生效。
 """
 from typing import Optional, TypedDict
 
+from . import city as citymod
 from . import config
 
 
@@ -74,6 +75,7 @@ class LdcsState(TypedDict, total=False):
     unemp_unknown: bool
     # 失业保险金支线：三个槽位（缴费月数 / 离职情形码 / 失业登记+求职要求）
     unemp_paid_months: Optional[int]
+    unemp_start_year: Optional[int]  # 「哪一年开始缴/入职」—— 年份不是年限，别折算成月数
     unemp_reason: Optional[str]
     unemp_registered: Optional[bool]
     _intent: str
@@ -138,6 +140,9 @@ def new_state() -> dict:
         "extract_src": None,
         # ---- 失业保险金测算支线 ----
         "unemp_paid_months": None,       # 累计缴费月数（月粒度）
+        # 「哪一年开始缴 / 哪一年入职」——**年份**，不是年限。
+        # 有了它就说明用户已经报过起点，只是月数还不知道；别把 2025 折成 2025 个月/25 年。
+        "unemp_start_year": None,
         # 条件②非因本人意愿中断就业：情形码（见 unemp_calc.INVOLUNTARY_REASONS / VOLUNTARY_REASON）
         "unemp_reason": None,
         # 条件③已办理失业登记并有求职要求：True/False/None(未确认)
@@ -169,7 +174,14 @@ def AGE_THRESHOLD_FEMALE() -> int:
 
 
 def GD_OTHER_YEARS() -> int:
-    """广东省内（非广州）分支要求的最低累计缴费年限。"""
+    """广东省内非本市户籍分支要求的累计缴费年限（0 = 该市不要求年限）。
+
+    深圳：5 年；深圳：不要求，返回 0 —— 规则写在 `ldcs/city.py`，别在这里写死。
+    ⚠️ 目前**没有程序判定**用这个值（分支二只讲规则、不下判定），
+    它只作为话术与配置页的说明性常量存在，不要拿它去卡资格。
+    """
+    if not citymod.profile().get("gd_other_requires_years"):
+        return 0
     return int(config.get_config()["business"]["gd_other_years_required"])
 
 
@@ -200,9 +212,14 @@ def classify_branch(province: Optional[str], city: Optional[str]) -> tuple:
     """户籍分类，决定走哪条判定分支。返回 (branch | None, missing)。
 
     三个分支的业务含义不同，别混：
-      gz          广州市户籍 → 市内待遇领取地以「最后参保地」为准
-      gd_other    广东省内其他市户籍 → 还要看省内累计缴费年限够不够 GD_OTHER_YEARS()
+      gz          本市户籍（深圳版=深圳市，深圳版=深圳市）
+                  → 本市内待遇领取地以「最后参保地」为准
+      gd_other    广东省内其他市户籍 → 看该市规则是否要省内/本市累计缴费年限
+                  （深圳要满 5 年；深圳不要，见 ldcs/city.py）
       other_prov  省外户籍 → 要按「户籍地 / 最后参保地 / 缴费满 10 年地」三者规则判
+
+    ⚠️ 「本市」不写死 shenzhen：改由 `city.local_code()` 取当前配置的市，
+    否则把城市切成深圳后，深圳户籍会被当成「省内其他市」，走错分支。
 
     missing 的判定口径（与 v5 保持一致，改这里等于改政策）：
       广东给到市才算齐；外省**只给到省就算齐**（走 other_prov），
@@ -213,7 +230,7 @@ def classify_branch(province: Optional[str], city: Optional[str]) -> tuple:
     if province == "guangdong":
         if not city:
             return None, True
-        return ("gz" if city == "guangzhou" else "gd_other"), False
+        return ("gz" if city == citymod.local_code() else "gd_other"), False
     return "other_prov", False
 
 
