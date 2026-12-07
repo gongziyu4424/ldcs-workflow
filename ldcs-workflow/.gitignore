@@ -4,6 +4,8 @@
 *.key
 *.pem
 .mcp_sessions.json
+# 会话落盘目录（演示台 state，运行时产物，别提交）
+data/sessions/
 
 # Python
 __pycache__/
